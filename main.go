@@ -28,7 +28,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/go-piv/piv-go/v2/piv"
+	"filippo.io/yubikey-agent/internal/piv"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/term"
