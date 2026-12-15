@@ -188,22 +188,36 @@ func (c *Client) Open(card string) (*YubiKey, error) {
 	return yk, nil
 }
 
-// Version returns the version as reported by the PIV applet. For newer
-// YubiKeys (>=4.0.0) this corresponds to the version of the YubiKey itself.
+// Version returns the firmware version of the YubiKey. For YubiKeys >= 4.0.0,
+// this is reported by the PIV applet.
 //
 // Older YubiKeys return values that aren't directly related to the YubiKey
 // version. For example, 3rd generation YubiKeys report 1.0.X.
-func (yk *YubiKey) Version() Version {
+//
+// On pre-release firmware, the PIV applet reports 0.0.1, so the first call to
+// Version queries the management applet instead. Switching applets clears any
+// active PIN verification and management key authentication.
+func (yk *YubiKey) Version() (Version, error) {
+	if *yk.version == prereleaseVersion {
+		v, err := ykPrereleaseVersion(yk.tx)
+		if err != nil {
+			return Version{}, fmt.Errorf("getting yubikey version: %w", err)
+		}
+		yk.version = v
+	}
 	return Version{
 		Major: int(yk.version.major),
 		Minor: int(yk.version.minor),
 		Patch: int(yk.version.patch),
-	}
+	}, nil
 }
 
 // Serial returns the YubiKey's serial number.
+//
+// On YubiKeys older than 5.0.0, this temporarily switches to the OTP applet,
+// which clears any active PIN verification and management key authentication.
 func (yk *YubiKey) Serial() (uint32, error) {
-	return ykSerial(yk.tx, yk.version)
+	return ykSerial(yk.tx)
 }
 
 func encodePIN(pin string) ([]byte, error) {
@@ -371,7 +385,7 @@ type version struct {
 //
 // Use DefaultManagementKey if the management key hasn't been set.
 func (yk *YubiKey) authManagementKey(key []byte) error {
-	return ykAuthenticate(yk.tx, key, yk.rand, yk.version)
+	return ykAuthenticate(yk.tx, key, yk.rand)
 }
 
 var (
@@ -393,23 +407,28 @@ var managementKeyLengthMap = map[byte]int{
 	algAES256: 32,
 }
 
-func ykAuthenticate(tx *scTx, key []byte, rand io.Reader, version *version) error {
+func ykAuthenticate(tx *scTx, key []byte, rand io.Reader) error {
 	// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-73-4.pdf#page=92
 	// https://tsapps.nist.gov/publication/get_pdf.cfm?pub_id=918402#page=114
 
+	// Query slot metadata for the management key algorithm (>= 5.3.0), falling
+	// back to 3DES if GET METADATA is unsupported (6D00).
 	var managementKeyType byte
-	if supportsVersion(version, 5, 3, 0) {
-		// if yubikey version >= 5.3.0, determine management key type using slot metadata
-		cmd := apdu{
-			instruction: insGetMetadata,
-			param1:      0x00,
-			param2:      keyCardManagement,
-		}
-		resp, err := tx.Transmit(cmd)
-		if err != nil {
-			return fmt.Errorf("determining key management type: %w", err)
-		}
-		managementKeyType = resp[2:][0]
+	cmd := apdu{
+		instruction: insGetMetadata,
+		param1:      0x00,
+		param2:      keyCardManagement,
+	}
+	resp, err := tx.Transmit(cmd)
+	switch {
+	case isStatus(err, 0x6d, 0x00):
+		managementKeyType = alg3DES
+	case err != nil:
+		return fmt.Errorf("determining key management type: %w", err)
+	case len(resp) < 3:
+		return fmt.Errorf("determining key management type: metadata of %d bytes", len(resp))
+	default:
+		managementKeyType = resp[2]
 	}
 
 	// set challengeLength based on managementKeyType
@@ -427,7 +446,7 @@ func ykAuthenticate(tx *scTx, key []byte, rand io.Reader, version *version) erro
 	}
 
 	// request a witness
-	cmd := apdu{
+	cmd = apdu{
 		instruction: insAuthenticate,
 		param1:      managementKeyType,
 		param2:      keyCardManagement,
@@ -438,7 +457,7 @@ func ykAuthenticate(tx *scTx, key []byte, rand io.Reader, version *version) erro
 			0x00, // Return encrypted random
 		},
 	}
-	resp, err := tx.Transmit(cmd)
+	resp, err = tx.Transmit(cmd)
 	if err != nil {
 		return fmt.Errorf("get auth challenge: %w", err)
 	}
@@ -536,10 +555,10 @@ func ykAuthenticate(tx *scTx, key []byte, rand io.Reader, version *version) erro
 //		// ...
 //	}
 func (yk *YubiKey) SetManagementKey(oldKey, newKey []byte) error {
-	if err := ykAuthenticate(yk.tx, oldKey, yk.rand, yk.version); err != nil {
+	if err := ykAuthenticate(yk.tx, oldKey, yk.rand); err != nil {
 		return fmt.Errorf("authenticating with old key: %w", err)
 	}
-	if err := ykSetManagementKey(yk.tx, newKey, false, yk.version); err != nil {
+	if err := ykSetManagementKey(yk.tx, newKey, false); err != nil {
 		return err
 	}
 	return nil
@@ -547,41 +566,47 @@ func (yk *YubiKey) SetManagementKey(oldKey, newKey []byte) error {
 
 // ykSetManagementKey updates the management key to a new key. This requires
 // authenticating with the existing management key.
-func ykSetManagementKey(tx *scTx, key []byte, touch bool, version *version) error {
-	var managementKeyType byte
-	if supportsVersion(version, 5, 4, 0) {
-		// if yubikey version >= 5.4.0, set AES management key
-		switch len(key) {
-		case 16:
-			managementKeyType = algAES128
-		case 24:
-			managementKeyType = algAES192
-		case 32:
-			managementKeyType = algAES256
-		default:
-			return fmt.Errorf("invalid new AES management key length: %d bytes (expected 16, 24, or 32)", len(key))
+func ykSetManagementKey(tx *scTx, key []byte, touch bool) error {
+	// Firmware >= 5.4.0 supports AES management keys; older firmware rejects
+	// AES with 6A80 (incorrect data) and only accepts 24-byte 3DES keys.
+	var managementKeyTypes []byte
+	switch len(key) {
+	case 16:
+		managementKeyTypes = []byte{algAES128}
+	case 24:
+		managementKeyTypes = []byte{algAES192, alg3DES}
+	case 32:
+		managementKeyTypes = []byte{algAES256}
+	default:
+		return fmt.Errorf("invalid new management key length: %d bytes (expected 16, 24, or 32)", len(key))
+	}
+	var err error
+	for _, managementKeyType := range managementKeyTypes {
+		cmd := apdu{
+			instruction: insSetMGMKey,
+			param1:      0xff,
+			param2:      0xff,
+			data: append([]byte{
+				managementKeyType, keyCardManagement, byte(len(key)),
+			}, key[:]...),
 		}
-	} else if len(key) == 24 {
-		// if yubikey version < 5.4.0, set legacy 3DES management key
-		managementKeyType = alg3DES
-	} else {
-		return fmt.Errorf("invalid new 3DES management key length: %d bytes (expected 24)", len(key))
+		if touch {
+			cmd.param2 = 0xfe
+		}
+		if _, err = tx.Transmit(cmd); !isStatus(err, 0x6a, 0x80) {
+			break
+		}
 	}
-	cmd := apdu{
-		instruction: insSetMGMKey,
-		param1:      0xff,
-		param2:      0xff,
-		data: append([]byte{
-			managementKeyType, keyCardManagement, byte(len(key)),
-		}, key[:]...),
-	}
-	if touch {
-		cmd.param2 = 0xfe
-	}
-	if _, err := tx.Transmit(cmd); err != nil {
+	if err != nil {
 		return fmt.Errorf("command failed: %w", err)
 	}
 	return nil
+}
+
+// isStatus reports whether err wraps an apduErr with status word sw1/sw2.
+func isStatus(err error, sw1, sw2 byte) bool {
+	var e *apduErr
+	return errors.As(err, &e) && e.sw1 == sw1 && e.sw2 == sw2
 }
 
 // SetPIN updates the PIN to a new value. For compatibility, PINs should be 1-8
@@ -695,17 +720,17 @@ func ykChangePUK(tx *scTx, oldPUK, newPUK string) error {
 //		// ...
 //	}
 func (yk *YubiKey) SetRetries(managementKey []byte, pin string, pinRetries int, pukRetries int) error {
-	return ykSetRetries(yk.tx, managementKey, pin, pinRetries, pukRetries, yk.rand, yk.version)
+	return ykSetRetries(yk.tx, managementKey, pin, pinRetries, pukRetries, yk.rand)
 }
 
-func ykSetRetries(tx *scTx, managementKey []byte, pin string, pinRetries int, pukRetries int, rand io.Reader, version *version) error {
+func ykSetRetries(tx *scTx, managementKey []byte, pin string, pinRetries int, pukRetries int, rand io.Reader) error {
 	if pinRetries < 1 || pukRetries < 1 || pinRetries > 255 || pukRetries > 255 {
 		return fmt.Errorf("pinRetries and pukRetries must both be in range 1 - 255")
 	}
 
 	// NOTE: this action requires the management key AND PIN to be authenticated on
 	// the same transaction. It doesn't work otherwise.
-	if err := ykAuthenticate(tx, managementKey, rand, version); err != nil {
+	if err := ykAuthenticate(tx, managementKey, rand); err != nil {
 		return fmt.Errorf("authenticating with management key: %w", err)
 	}
 	if err := ykLogin(tx, pin); err != nil {
@@ -748,18 +773,73 @@ func ykVersion(tx *scTx) (*version, error) {
 	return &version{resp[0], resp[1], resp[2]}, nil
 }
 
-func ykSerial(tx *scTx, v *version) (uint32, error) {
-	cmd := apdu{instruction: insGetSerial}
-	if v.major < 5 {
-		// Earlier versions of YubiKeys required using the yubikey applet to get
-		// the serial number. Newer ones have this built into the PIV applet.
+// prereleaseVersion is the sentinel version reported by applets on pre-release
+// YubiKey firmware.
+var prereleaseVersion = version{0, 0, 1}
+
+// ykPrereleaseVersion reads the real firmware version from the management
+// applet's device info, matching resolve_dev_version in yubikey-manager.
+//
+// https://github.com/Yubico/yubikey-manager/blob/release/6.0.0-beta.1/crates/yubikit/src/management.rs
+func ykPrereleaseVersion(tx *scTx) (v *version, err error) {
+	const (
+		insReadConfig       = 0x1d
+		tagMoreData         = 0x10
+		tagVersionQualifier = 0x19
+		tagQualifierVersion = 0x01
+	)
+	if err := ykSelectApplication(tx, aidManagement[:]); err != nil {
+		return nil, fmt.Errorf("selecting management applet: %w", err)
+	}
+	defer func() {
+		if selErr := ykSelectApplication(tx, aidPIV[:]); selErr != nil && err == nil {
+			v, err = nil, fmt.Errorf("selecting piv applet: %w", selErr)
+		}
+	}()
+	// Device info is paginated; tagMoreData reports how many pages remain.
+	for page, more := 0, 1; more > 0 && page <= 0xff; page++ {
+		more--
+		resp, err := tx.Transmit(apdu{instruction: insReadConfig, param1: byte(page)})
+		if err != nil {
+			return nil, fmt.Errorf("reading device info: %w", err)
+		}
+		if len(resp) < 1 || int(resp[0]) != len(resp)-1 {
+			return nil, errors.New("invalid device info length")
+		}
+		info := resp[1:]
+		if m, err := findTLVTag(info, tagMoreData); err == nil && len(m) > 0 {
+			more = int(m[len(m)-1])
+		}
+		qualifier, err := findTLVTag(info, tagVersionQualifier)
+		if err == errTagNotFound {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("parsing device info: %w", err)
+		}
+		b, err := findTLVTag(qualifier, tagQualifierVersion)
+		if err != nil || len(b) != 3 {
+			return nil, errors.New("invalid version qualifier in device info")
+		}
+		if v := (version{b[0], b[1], b[2]}); v != prereleaseVersion {
+			return &v, nil
+		}
+		break
+	}
+	return nil, errors.New("device info doesn't have the version of the pre-release firmware")
+}
+
+func ykSerial(tx *scTx) (uint32, error) {
+	resp, err := tx.Transmit(apdu{instruction: insGetSerial})
+	if isStatus(err, 0x6d, 0x00) {
+		// Firmware < 5.0 lacks GET SERIAL in the PIV applet; fall back to the
+		// YubiKey/OTP applet.
 		if err := ykSelectApplication(tx, aidYubiKey[:]); err != nil {
 			return 0, fmt.Errorf("selecting yubikey applet: %w", err)
 		}
 		defer ykSelectApplication(tx, aidPIV[:])
-		cmd = apdu{instruction: 0x01, param1: 0x10}
+		resp, err = tx.Transmit(apdu{instruction: 0x01, param1: 0x10})
 	}
-	resp, err := tx.Transmit(cmd)
 	if err != nil {
 		return 0, fmt.Errorf("smart card command: %w", err)
 	}
@@ -786,7 +866,7 @@ func (yk *YubiKey) Metadata(pin string) (*Metadata, error) {
 // store the management key on the smart card instead of managing the PIN and
 // management key seperately.
 func (yk *YubiKey) SetMetadata(key []byte, m *Metadata) error {
-	return ykSetProtectedMetadata(yk.tx, key, m, yk.rand, yk.version)
+	return ykSetProtectedMetadata(yk.tx, key, m, yk.rand)
 }
 
 // Metadata holds protected metadata. This is primarily used by YubiKey manager
@@ -915,7 +995,7 @@ func ykGetProtectedMetadata(tx *scTx, pin string) (*Metadata, error) {
 	return &m, nil
 }
 
-func ykSetProtectedMetadata(tx *scTx, key []byte, m *Metadata, rand io.Reader, version *version) error {
+func ykSetProtectedMetadata(tx *scTx, key []byte, m *Metadata, rand io.Reader) error {
 	data, err := m.marshal()
 	if err != nil {
 		return fmt.Errorf("encoding metadata: %v", err)
@@ -929,7 +1009,7 @@ func ykSetProtectedMetadata(tx *scTx, key []byte, m *Metadata, rand io.Reader, v
 	}, marshalASN1(0x53, data)...)
 	// NOTE: for some reason this action requires the management key authenticated
 	// on the same transaction. It doesn't work otherwise.
-	if err := ykAuthenticate(tx, key, rand, version); err != nil {
+	if err := ykAuthenticate(tx, key, rand); err != nil {
 		return fmt.Errorf("authenticating with key: %w", err)
 	}
 	cmd := apdu{
@@ -942,14 +1022,4 @@ func ykSetProtectedMetadata(tx *scTx, key []byte, m *Metadata, rand io.Reader, v
 		return fmt.Errorf("command failed: %w", err)
 	}
 	return nil
-}
-
-func supportsVersion(v *version, major, minor, patch byte) bool {
-	if v.major != major {
-		return v.major > major
-	}
-	if v.minor != minor {
-		return v.minor > minor
-	}
-	return v.patch >= patch
 }

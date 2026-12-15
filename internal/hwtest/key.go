@@ -139,8 +139,11 @@ func enumerate(b piv.Backend, allowed []uint32) ([]*Key, error) {
 			yk.Close()
 			return nil, fmt.Errorf("hwtest: reader %q: reading the serial number: %w: %w", reader, err, errNotTestKey)
 		}
-		version := yk.Version()
+		version, err := yk.Version()
 		yk.Close()
+		if err != nil {
+			return nil, fmt.Errorf("hwtest: reader %q: %w", reader, err)
+		}
 		if !slices.Contains(allowed, serial) {
 			return nil, fmt.Errorf("hwtest: reader %q: YubiKey with serial number %d: %w", reader, serial, errNotTestKey)
 		}

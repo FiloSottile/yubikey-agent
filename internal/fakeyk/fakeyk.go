@@ -60,6 +60,10 @@ var ErrCrashed = errors.New("fakeyk: the card stopped answering")
 // modeled on a real device (including its USB interface configuration).
 type Firmware struct {
 	version [3]byte
+	// prerelease reports whether this is pre-release firmware: applets report
+	// version 0.0.1 and the real version lives in the management applet's
+	// device info.
+	prerelease bool
 
 	// formFactor is the form factor byte included in attestation certificates,
 	// or 0 if omitted.
@@ -153,19 +157,47 @@ var (
 	}
 )
 
+// Firmware600Beta models the 6.0.0 beta 1 firmware: it behaves like
+// [Firmware571], except it reports a pre-release version (0.0.1 from applets,
+// real version in management device info) and rejects 3DES management keys.
+//
+// https://github.com/Yubico/yubikey-manager/blob/release/6.0.0-beta.1/crates/yubikit/src/management.rs
+var Firmware600Beta = func() *Firmware {
+	fw := *Firmware571
+	fw.version = [3]byte{6, 0, 0}
+	fw.prerelease = true
+	fw.tdesManagementKey = false
+	return &fw
+}()
+
 // Firmwares returns all supported firmware profiles.
 func Firmwares() []*Firmware {
-	return []*Firmware{Firmware437, Firmware571}
+	return []*Firmware{Firmware437, Firmware571, Firmware600Beta}
 }
 
-// String returns the firmware version formatted as "major.minor.patch".
+// String returns the firmware version formatted as "major.minor.patch", with
+// ".beta.1" appended for pre-release firmware.
 func (f *Firmware) String() string {
-	return fmt.Sprintf("%d.%d.%d", f.version[0], f.version[1], f.version[2])
+	s := fmt.Sprintf("%d.%d.%d", f.version[0], f.version[1], f.version[2])
+	if f.prerelease {
+		s += ".beta.1"
+	}
+	return s
 }
 
-// Version returns the firmware version.
+// Version returns the real firmware version (even for pre-release firmware
+// whose applets report 0.0.1).
 func (f *Firmware) Version() piv.Version {
 	return piv.Version{Major: int(f.version[0]), Minor: int(f.version[1]), Patch: int(f.version[2])}
+}
+
+// reported returns the version bytes reported directly by applets (0.0.1 for
+// pre-release firmware).
+func (f *Firmware) reported() []byte {
+	if f.prerelease {
+		return []byte{0, 0, 1}
+	}
+	return f.version[:]
 }
 
 // Card is an in-memory fake YubiKey. Its state persists across connections,
@@ -461,6 +493,9 @@ func (c *Card) dispatch(ins, p1, p2 byte, data []byte) ([]byte, uint16, error) {
 		}
 		return nil, 0, notModeled("OTP application instruction %#02x %#02x", ins, p1)
 	case appletManagement:
+		if ins == insReadConfig && p2 == 0x00 && len(data) == 0 && c.fw.prerelease {
+			return c.deviceInfo(p1)
+		}
 		return nil, 0, notModeled("management application instruction %#02x", ins)
 	default:
 		if ins == insVerify || ins == insGenerate {
@@ -488,11 +523,12 @@ func (c *Card) selectApplet(p1, p2 byte, aid []byte) ([]byte, uint16, error) {
 		c.applet = appletOTP
 		c.pivSession = pivSession{}
 		// Trailing bytes are the OTP slot status from the reference YubiKey.
-		return append(c.fw.version[:], 0x01, 0x05, 0x00, 0x05, 0x0f, 0x00, 0x00), swOK, nil
+		return append(c.fw.reported(), 0x01, 0x05, 0x00, 0x05, 0x0f, 0x00, 0x00), swOK, nil
 	case hasPrefix(aid, aidManagement):
 		c.applet = appletManagement
 		c.pivSession = pivSession{}
-		return []byte("Virtual mgr - FW version " + c.fw.String()), swOK, nil
+		v := c.fw.reported()
+		return fmt.Appendf(nil, "Virtual mgr - FW version %d.%d.%d", v[0], v[1], v[2]), swOK, nil
 	case hasPrefix(aid, aidOTP), hasPrefix(aid, aidNone):
 		if c.fw.failedSelectDeselects {
 			c.applet = appletNone
@@ -510,4 +546,31 @@ func hasPrefix(b, prefix []byte) bool {
 
 func be32(v uint32) []byte {
 	return []byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}
+}
+
+// insReadConfig is the management applet instruction that returns a page of
+// device info.
+const insReadConfig = 0x1d
+
+// deviceInfo returns a page of management device info for pre-release firmware.
+// Page 0 advertises 3 additional pages; page 1 contains the version qualifier
+// TLV (version, release type, and iteration). Other fields and pages 2–3 are
+// not modeled.
+func (c *Card) deviceInfo(page byte) ([]byte, uint16, error) {
+	var info []byte
+	switch page {
+	case 0:
+		info = encodeTLV(0x02, be32(c.serial))
+		info = append(info, encodeTLV(0x05, c.fw.reported())...)
+		info = append(info, encodeTLV(0x10, []byte{3})...)
+	case 1:
+		const beta = 1
+		qualifier := encodeTLV(0x01, c.fw.version[:])
+		qualifier = append(qualifier, encodeTLV(0x02, []byte{beta})...)
+		qualifier = append(qualifier, encodeTLV(0x03, be32(1))...)
+		info = encodeTLV(0x19, qualifier)
+	default:
+		return nil, 0, notModeled("page %d of the device information", page)
+	}
+	return append([]byte{byte(len(info))}, info...), swOK, nil
 }

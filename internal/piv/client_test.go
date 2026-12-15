@@ -60,6 +60,7 @@ var clientTests = []struct {
 	{"Setup", testSetup},
 	{"Algorithms", testAlgorithms},
 	{"Reset", testReset},
+	{"KeepsPIN", testKeepsPIN},
 }
 
 // TestClient runs clientTests against every fake firmware profile.
@@ -113,6 +114,31 @@ func (tg target) open(t *testing.T) *piv.YubiKey {
 	return yk
 }
 
+// prerelease reports whether the PIV applet reports the pre-release sentinel
+// version (0.0.1).
+func (tg target) prerelease(t *testing.T) bool {
+	t.Helper()
+	conn, err := tg.backend.Connect(tg.reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.End()
+	var resp []byte
+	for _, cmd := range [][]byte{
+		{0x00, 0xa4, 0x04, 0x00, 0x05, 0xa0, 0x00, 0x00, 0x03, 0x08}, // SELECT PIV
+		{0x00, 0xfd, 0x00, 0x00, 0x00},                               // GET VERSION
+	} {
+		if resp, err = conn.Transmit(cmd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return bytes.Equal(resp, []byte{0x00, 0x00, 0x01, 0x90, 0x00})
+}
+
 // atLeast reports whether the target's firmware is at least major.minor.
 func (tg target) atLeast(major, minor int) bool {
 	return tg.version.Major > major || tg.version.Major == major && tg.version.Minor >= minor
@@ -144,8 +170,8 @@ func testIdentity(t *testing.T, tg target) {
 		if serial, err := yk.Serial(); err != nil || serial != tg.serial {
 			t.Errorf("Serial() = %d, %v, want %d", serial, err, tg.serial)
 		}
-		if v := yk.Version(); v != tg.version {
-			t.Errorf("Version() = %v, want %v", v, tg.version)
+		if v, err := yk.Version(); err != nil || v != tg.version {
+			t.Errorf("Version() = %v, %v, want %v", v, err, tg.version)
 		}
 	}
 	// Confirm the PIV applet remains selected after Serial and Version.
@@ -463,4 +489,85 @@ func certificate(t *testing.T, pub crypto.PublicKey) *x509.Certificate {
 		t.Fatal(err)
 	}
 	return cert
+}
+
+// testKeepsPIN verifies that client operations preserve PIN verification state
+// whenever the hardware permits.
+//
+// Selecting another applet clears PIN verification. On firmware >= 5.0, all
+// normal operations stay in the PIV applet and re-selecting PIV in Open does
+// not clear the PIN. On firmware < 5.0, Serial must switch to the OTP applet
+// and re-selecting PIV clears the PIN.
+//
+// On pre-release firmware, only the first Version call switches to the
+// management applet; subsequent calls use the cached version.
+func testKeepsPIN(t *testing.T, tg target) {
+	keeps := tg.atLeast(5, 0)
+	prerelease := tg.prerelease(t)
+	verify := func(yk *piv.YubiKey) {
+		t.Helper()
+		if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+			t.Fatal(err)
+		}
+		if !verified(t, yk) {
+			t.Fatal("the PIN is not verified after VerifyPIN")
+		}
+	}
+
+	// Management-key operations and PrivateKey lookup should preserve PIN state.
+	yk := tg.open(t)
+	verify(yk)
+	pub, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, neverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !verified(t, yk) {
+		t.Error("after GenerateKey, the PIN is not verified")
+	}
+	if _, err := yk.PrivateKey(piv.SlotAuthentication, pub, piv.KeyAuth{}); err != nil {
+		t.Fatal(err)
+	}
+	if !verified(t, yk) {
+		t.Error("after PrivateKey, the PIN is not verified")
+	}
+
+	// Serial preserves PIN state on firmware >= 5.0.
+	if serial, err := yk.Serial(); err != nil || serial != tg.serial {
+		t.Errorf("Serial() = %d, %v, want %d", serial, err, tg.serial)
+	}
+	if got := verified(t, yk); got != keeps {
+		t.Errorf("after Serial, the PIN is verified: %v, want %v", got, keeps)
+	}
+
+	// Re-opening a connection preserves PIN state on firmware >= 5.0.
+	verify(yk)
+	if err := yk.Close(); err != nil {
+		t.Fatal(err)
+	}
+	yk = tg.connect(t)
+	if got := verified(t, yk); got != keeps {
+		t.Errorf("after Open, the PIN is verified: %v, want %v", got, keeps)
+	}
+	if serial, err := yk.Serial(); err != nil || serial != tg.serial {
+		t.Errorf("Serial() = %d, %v, want %d", serial, err, tg.serial)
+	}
+	if got := verified(t, yk); got != keeps {
+		t.Errorf("after Open and Serial, the PIN is verified: %v, want %v", got, keeps)
+	}
+
+	// Version only drops PIN state on the first call for pre-release firmware.
+	verify(yk)
+	if v, err := yk.Version(); err != nil || v != tg.version {
+		t.Errorf("Version() = %v, %v, want %v", v, err, tg.version)
+	}
+	if got := verified(t, yk); got == prerelease {
+		t.Errorf("after Version, the PIN is verified: %v, want %v", got, !prerelease)
+	}
+	verify(yk)
+	if v, err := yk.Version(); err != nil || v != tg.version {
+		t.Errorf("Version() = %v, %v, want %v", v, err, tg.version)
+	}
+	if !verified(t, yk) {
+		t.Error("after a second Version, the PIN is not verified")
+	}
 }

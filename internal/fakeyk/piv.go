@@ -216,7 +216,7 @@ func (c *Card) piv(ins, p1, p2 byte, data []byte) ([]byte, uint16, error) {
 func (c *Card) pivCommand(ins, p1, p2 byte, data []byte) ([]byte, uint16, error) {
 	switch ins {
 	case insGetVersion:
-		return c.fw.version[:], swOK, nil
+		return c.fw.reported(), swOK, nil
 
 	case insGetSerial:
 		if !c.fw.serialInPIV {
@@ -825,7 +825,7 @@ func (c *Card) initAttestation() {
 		NotAfter:           attestationNotAfter,
 		SignatureAlgorithm: x509.SHA256WithRSA,
 		ExtraExtensions: []pkix.Extension{
-			{Id: oidFirmwareVersion, Value: c.fw.version[:]},
+			{Id: oidFirmwareVersion, Value: c.fw.reported()},
 		},
 	}
 	if c.fw.attestationCA {
@@ -871,7 +871,7 @@ func (c *Card) attest(p1, p2 byte) ([]byte, uint16, error) {
 		NotAfter:           attestationNotAfter,
 		SignatureAlgorithm: x509.SHA256WithRSA,
 		ExtraExtensions: []pkix.Extension{
-			{Id: oidFirmwareVersion, Value: c.fw.version[:]},
+			{Id: oidFirmwareVersion, Value: c.fw.reported()},
 			{Id: oidSerialNumber, Value: serialNumber},
 			{Id: oidKeyPolicy, Value: []byte{s.pinPolicy, s.touchPolicy}},
 		},
