@@ -319,8 +319,8 @@ func ykReset(tx *scTx, r io.Reader) error {
 		return fmt.Errorf("generating random puk: %v", err)
 	}
 
-	pin := pinInt.String()
-	puk := pukInt.String()
+	pin := fmt.Sprintf("%08d", pinInt)
+	puk := fmt.Sprintf("%08d", pukInt)
 
 	for {
 		err := ykLogin(tx, pin)
