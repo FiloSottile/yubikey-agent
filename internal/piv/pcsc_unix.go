@@ -35,7 +35,6 @@ import "C"
 
 import (
 	"bytes"
-	"fmt"
 	"unsafe"
 )
 
@@ -110,43 +109,27 @@ func (h *scHandle) Close() error {
 	return scCheck(C.SCardDisconnect(h.h, C.SCARD_LEAVE_CARD))
 }
 
-type scTx struct {
-	h C.SCARDHANDLE
+func (h *scHandle) Begin() error {
+	return scCheck(C.SCardBeginTransaction(h.h))
 }
 
-func (h *scHandle) Begin() (*scTx, error) {
-	if err := scCheck(C.SCardBeginTransaction(h.h)); err != nil {
-		return nil, err
-	}
-	return &scTx{h.h}, nil
+func (h *scHandle) End() error {
+	return scCheck(C.SCardEndTransaction(h.h, C.SCARD_LEAVE_CARD))
 }
 
-func (t *scTx) Close() error {
-	return scCheck(C.SCardEndTransaction(t.h, C.SCARD_LEAVE_CARD))
-}
-
-func (t *scTx) transmit(req []byte) (more bool, b []byte, err error) {
+// Transmit sends a command APDU and returns the raw response APDU, including
+// the trailing status bytes.
+func (h *scHandle) Transmit(req []byte) ([]byte, error) {
 	var resp [C.MAX_BUFFER_SIZE_EXTENDED]byte
 	reqN := C.DWORD(len(req))
 	respN := C.DWORD(len(resp))
 	rc := C.SCardTransmit(
-		t.h,
+		h.h,
 		C.SCARD_PCI_T1,
 		(*C.BYTE)(&req[0]), reqN, nil,
 		(*C.BYTE)(&resp[0]), &respN)
 	if err := scCheck(rc); err != nil {
-		return false, nil, fmt.Errorf("transmitting request: %w", err)
+		return nil, err
 	}
-	if respN < 2 {
-		return false, nil, fmt.Errorf("scard response too short: %d", respN)
-	}
-	sw1 := resp[respN-2]
-	sw2 := resp[respN-1]
-	if sw1 == 0x90 && sw2 == 0x00 {
-		return false, resp[:respN-2], nil
-	}
-	if sw1 == 0x61 {
-		return true, resp[:respN-2], nil
-	}
-	return false, nil, &apduErr{sw1, sw2}
+	return resp[:respN], nil
 }

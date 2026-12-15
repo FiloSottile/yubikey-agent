@@ -154,29 +154,24 @@ func (h *scHandle) Close() error {
 	return scCheck(r0)
 }
 
-func (h *scHandle) Begin() (*scTx, error) {
+func (h *scHandle) Begin() error {
 	r0, _, _ := procSCardBeginTransaction.Call(uintptr(h.handle))
-	if err := scCheck(r0); err != nil {
-		return nil, err
-	}
-	return &scTx{h.handle}, nil
-}
-
-func (t *scTx) Close() error {
-	r0, _, _ := procSCardEndTransaction.Call(uintptr(t.handle), scardLeaveCard)
 	return scCheck(r0)
 }
 
-type scTx struct {
-	handle syscall.Handle
+func (h *scHandle) End() error {
+	r0, _, _ := procSCardEndTransaction.Call(uintptr(h.handle), scardLeaveCard)
+	return scCheck(r0)
 }
 
-func (t *scTx) transmit(req []byte) (more bool, b []byte, err error) {
+// Transmit sends a command APDU and returns the raw response APDU, including
+// the trailing status bytes.
+func (h *scHandle) Transmit(req []byte) ([]byte, error) {
 	var resp [maxBufferSizeExtended]byte
 	reqN := len(req)
 	respN := len(resp)
 	r0, _, _ := procSCardTransmit.Call(
-		uintptr(t.handle),
+		uintptr(h.handle),
 		uintptr(scardPCIT1),
 		uintptr(unsafe.Pointer(&req[0])),
 		uintptr(reqN),
@@ -186,18 +181,7 @@ func (t *scTx) transmit(req []byte) (more bool, b []byte, err error) {
 	)
 
 	if err := scCheck(r0); err != nil {
-		return false, nil, fmt.Errorf("transmitting request: %w", err)
+		return nil, err
 	}
-	if respN < 2 {
-		return false, nil, fmt.Errorf("scard response too short: %d", respN)
-	}
-	sw1 := resp[respN-2]
-	sw2 := resp[respN-1]
-	if sw1 == 0x90 && sw2 == 0x00 {
-		return false, resp[:respN-2], nil
-	}
-	if sw1 == 0x61 {
-		return true, resp[:respN-2], nil
-	}
-	return false, nil, &apduErr{sw1, sw2}
+	return resp[:respN], nil
 }
