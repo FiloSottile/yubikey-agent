@@ -60,16 +60,10 @@ func main() {
 
 	if *setupFlag {
 		log.SetFlags(0)
-		yk := connectForSetup()
-		if *resetFlag {
-			if err := runReset(yk, os.Stdin, os.Stdout); err != nil {
-				log.Fatalln(err)
-			}
-		}
 		readPIN := func() ([]byte, error) {
 			return term.ReadPassword(int(os.Stdin.Fd()))
 		}
-		if err := runSetup(yk, os.Stdout, readPIN); err != nil {
+		if err := setupYK(&piv.Client{}, *resetFlag, os.Stdin, os.Stdout, readPIN); err != nil {
 			log.Fatalln(err)
 		}
 	} else {

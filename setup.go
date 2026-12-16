@@ -42,12 +42,21 @@ func init() {
 	Version = "(unknown version)"
 }
 
-func connectForSetup() *piv.YubiKey {
-	yk, err := openYK(&piv.Client{}, piv.Exclusive)
+// setupYK implements "yubikey-agent -setup": it connects to the YubiKey,
+// optionally resets it, and runs runSetup. Returned errors are formatted for
+// direct display to the user and may span multiple lines.
+func setupYK(client *piv.Client, reset bool, in io.Reader, out io.Writer, readPIN func() ([]byte, error)) error {
+	yk, err := openYK(client, piv.Exclusive)
 	if err != nil {
-		log.Fatalln("Failed to connect to the YubiKey:", err)
+		return fmt.Errorf("Failed to connect to the YubiKey: %w", err)
 	}
-	return yk
+	defer yk.Close()
+	if reset {
+		if err := runReset(yk, in, out); err != nil {
+			return err
+		}
+	}
+	return runSetup(yk, out, readPIN)
 }
 
 // runReset reads confirmation from in and resets the YubiKey's PIV applet.

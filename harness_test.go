@@ -52,14 +52,17 @@ type env struct {
 	// and login.
 	agent *Agent
 
-	mu       sync.Mutex
-	logs     bytes.Buffer
-	pin      string   // PIN configured during setup
-	answers  []string // queued responses for upcoming PIN prompts
-	onPrompt func()   // called while a PIN prompt is open
-	prompted []int    // tries left shown by each PIN prompt
-	wrong    []bool   // whether each PIN prompt said the last PIN was wrong
-	notified []string
+	mu      sync.Mutex
+	logs    bytes.Buffer
+	pin     string   // PIN configured during setup
+	answers []string // queued responses for upcoming PIN prompts
+
+	// onSetupPIN is called while setup waits for the user to type a PIN.
+	onSetupPIN func()
+	onPrompt   func() // called while a PIN prompt is open
+	prompted   []int  // tries left shown by each PIN prompt
+	wrong      []bool // whether each PIN prompt said the last PIN was wrong
+	notified   []string
 }
 
 // testSerial is the serial number assigned to each env's fake YubiKey.
@@ -274,26 +277,30 @@ func (e *env) setup(pin string) []ssh.PublicKey {
 	return keys
 }
 
-// runSetup executes runSetup with pin and repeat as the two PIN inputs,
-// returning the captured stdout and any error.
+// runSetup runs "yubikey-agent -setup" with pin and repeat as the two PIN
+// inputs, returning the captured stdout and any error.
 func (e *env) runSetup(pin, repeat string) (output string, err error) {
 	e.t.Helper()
-	yk, err := openYK(&e.agent.client, piv.Exclusive)
-	if err != nil {
-		e.t.Fatalf("setup can't open the YubiKey: %v", err)
-	}
-	defer yk.Close()
-	typed := []string{pin, repeat}
+	return e.typeSetup(pin, repeat)
+}
+
+// typeSetup runs setupYK, feeding pins to consecutive PIN prompts and returning
+// an error (simulating Ctrl-C) if setup prompts again after pins are exhausted.
+func (e *env) typeSetup(pins ...string) (output string, err error) {
+	e.t.Helper()
 	readPIN := func() ([]byte, error) {
-		if len(typed) == 0 {
-			return nil, errors.New("setup asked for the PIN a third time")
+		if f := e.onSetupPIN; f != nil {
+			f()
 		}
-		p := typed[0]
-		typed = typed[1:]
+		if len(pins) == 0 {
+			return nil, errors.New("the user pressed Ctrl-C")
+		}
+		p := pins[0]
+		pins = pins[1:]
 		return []byte(p), nil
 	}
 	out := &bytes.Buffer{}
-	err = runSetup(yk, out, readPIN)
+	err = setupYK(&e.agent.client, false, nil, out, readPIN)
 	return out.String(), err
 }
 
