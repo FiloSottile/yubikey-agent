@@ -122,3 +122,49 @@ func TestSetupKeyNoCertificate(t *testing.T) {
 		}
 	})
 }
+
+// TestSetupManagementKey verifies that setup stores a non-default management
+// key in PIN-protected metadata and uses AES-192 on firmware that supports it.
+func TestSetupManagementKey(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		e.setup("hunter22")
+		yk, err := openYK(&e.agent.client, piv.Exclusive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := yk.Metadata("hunter22")
+		if err != nil || m.ManagementKey == nil {
+			t.Fatalf("Metadata() = %+v, %v, want the management key", m, err)
+		}
+		if bytes.Equal(*m.ManagementKey, piv.DefaultManagementKey) {
+			t.Error("the management key is the default one")
+		}
+		if _, err := yk.GenerateKey(*m.ManagementKey, piv.SlotSignature, piv.Key{
+			Algorithm:   piv.AlgorithmEC256,
+			PINPolicy:   piv.PINPolicyOnce,
+			TouchPolicy: piv.TouchPolicyNever,
+		}); err != nil {
+			t.Errorf("GenerateKey with the stored management key: %v", err)
+		}
+		yk.Close()
+
+		if !e.metadata() {
+			return
+		}
+		// GET METADATA for slot 9b begins with tag 0x01, len 0x01, algorithm.
+		c, err := e.agent.client.Backend.Connect(e.reader(), piv.Shared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close(piv.LeaveCard)
+		selectPIV := []byte{0x00, 0xa4, 0x04, 0x00, 0x05, 0xa0, 0x00, 0x00, 0x03, 0x08}
+		if _, err := c.Transmit(selectPIV); err != nil {
+			t.Fatal(err)
+		}
+		const algAES192 = 0x0a
+		resp, err := c.Transmit([]byte{0x00, 0xf7, 0x00, 0x9b})
+		if err != nil || len(resp) < 3 || resp[0] != 0x01 || resp[2] != algAES192 {
+			t.Errorf("the metadata of the management key is %x, %v, want AES-192", resp, err)
+		}
+	})
+}
