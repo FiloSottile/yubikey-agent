@@ -91,13 +91,17 @@ type scHandle struct {
 	h C.SCARDHANDLE
 }
 
-func (c *scContext) Connect(reader string) (*scHandle, error) {
+func (c *scContext) Connect(reader string, mode ShareMode) (*scHandle, error) {
 	var (
 		handle         C.SCARDHANDLE
 		activeProtocol C.DWORD
 	)
+	share := C.DWORD(C.SCARD_SHARE_EXCLUSIVE)
+	if mode == Shared {
+		share = C.SCARD_SHARE_SHARED
+	}
 	rc := C.SCardConnect(c.ctx, C.CString(reader),
-		C.SCARD_SHARE_EXCLUSIVE, C.SCARD_PROTOCOL_T1,
+		share, C.SCARD_PROTOCOL_T1,
 		&handle, &activeProtocol)
 	if err := scCheck(rc); err != nil {
 		return nil, err
@@ -105,8 +109,15 @@ func (c *scContext) Connect(reader string) (*scHandle, error) {
 	return &scHandle{handle}, nil
 }
 
-func (h *scHandle) Close() error {
-	return scCheck(C.SCardDisconnect(h.h, C.SCARD_LEAVE_CARD))
+func (h *scHandle) Close(d Disposition) error {
+	disposition := C.DWORD(C.SCARD_LEAVE_CARD)
+	switch d {
+	case ResetCard:
+		disposition = C.SCARD_RESET_CARD
+	case UnpowerCard:
+		disposition = C.SCARD_UNPOWER_CARD
+	}
+	return scCheck(C.SCardDisconnect(h.h, disposition))
 }
 
 func (h *scHandle) Begin() error {

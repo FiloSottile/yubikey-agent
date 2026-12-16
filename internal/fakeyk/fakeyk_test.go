@@ -22,7 +22,7 @@ func TestNotModeled(t *testing.T) {
 		card := New(fw, 1)
 		backend := NewBackend(card)
 		readers, _ := backend.Readers()
-		conn, err := backend.Connect(readers[0])
+		conn, err := backend.Connect(readers[0], piv.Exclusive)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -56,7 +56,7 @@ func TestCrash(t *testing.T) {
 		connect := func() {
 			t.Helper()
 			var err error
-			if conn, err = backend.Connect(readers[0]); err != nil {
+			if conn, err = backend.Connect(readers[0], piv.Exclusive); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := conn.Transmit([]byte{0x00, insSelect, 0x04, 0x00, 0x05, 0xa0, 0x00, 0x00, 0x03, 0x08}); err != nil {
@@ -152,19 +152,19 @@ func TestCrash(t *testing.T) {
 		if err := conn.Begin(); !errors.Is(err, ErrCrashed) {
 			t.Errorf("firmware %v: a transaction after the crash: %v", fw, err)
 		}
-		if err := conn.Close(); err != nil {
+		if err := conn.Close(piv.LeaveCard); err != nil {
 			t.Fatal(err)
 		}
 
 		// On a new connection, session state is cleared and the target object
 		// (0x10) is gone, while all other objects remain intact.
-		if conn, err = backend.Connect(readers[0]); err != nil {
+		if conn, err = backend.Connect(readers[0], piv.Exclusive); err != nil {
 			t.Fatal(err)
 		}
 		if resp, err := conn.Transmit([]byte{0x00, insVerify, 0x00, 0x80, 0x00}); err != nil || !bytes.Equal(resp, []byte{0x6d, 0x00}) {
 			t.Errorf("firmware %v: a PIV command before SELECT: % x, %v", fw, resp, err)
 		}
-		conn.Close()
+		conn.Close(piv.LeaveCard)
 		connect()
 		card.managementAuth = false
 		if resp, err := put(0x11, 1); err != nil || !bytes.Equal(resp, []byte{0x69, 0x82}) {
@@ -190,7 +190,7 @@ func TestCrash(t *testing.T) {
 		}
 
 		// A PIV reset clears the post-crash state.
-		conn.Close()
+		conn.Close(piv.LeaveCard)
 		card.resetPIV()
 		connect()
 		resp, err = put(0x0d, 100)

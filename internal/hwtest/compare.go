@@ -38,8 +38,8 @@ type recorder struct {
 	x *Exchanges
 }
 
-func (r *recorder) Connect(reader string) (piv.Conn, error) {
-	c, err := r.Backend.Connect(reader)
+func (r *recorder) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
+	c, err := r.Backend.Connect(reader, mode)
 	if err != nil {
 		return nil, err
 	}

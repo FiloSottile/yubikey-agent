@@ -300,7 +300,7 @@ func (b *backend) Readers() ([]string, error) {
 	return names, nil
 }
 
-func (b *backend) Connect(reader string) (piv.Conn, error) {
+func (b *backend) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
 	for i, c := range b.cards {
 		if b.readerName(i) != reader {
 			continue
@@ -351,7 +351,7 @@ func (c *conn) Transmit(cmd []byte) ([]byte, error) {
 	return resp, err
 }
 
-func (c *conn) Close() error {
+func (c *conn) Close(d piv.Disposition) error {
 	c.card.mu.Lock()
 	defer c.card.mu.Unlock()
 	if c.closed {

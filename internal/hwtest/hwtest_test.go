@@ -273,7 +273,7 @@ func TestKeyBackend(t *testing.T) {
 	if len(readers) != 1 || readers[0] != keys[1].Reader() {
 		t.Errorf("Readers() = %q", readers)
 	}
-	if _, err := keys[1].Backend().Connect(keys[0].Reader()); err == nil {
+	if _, err := keys[1].Backend().Connect(keys[0].Reader(), piv.Exclusive); err == nil {
 		t.Error("the Backend of a key connected to another key")
 	}
 	if serial, err := keys[1].Open(t).Serial(); err != nil || serial != testKey+1 {

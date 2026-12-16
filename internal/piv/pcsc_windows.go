@@ -35,7 +35,10 @@ var (
 const (
 	scardScopeSystem      = 2
 	scardShareExclusive   = 1
+	scardShareShared      = 2
 	scardLeaveCard        = 0
+	scardResetCard        = 1
+	scardUnpowerCard      = 2
 	scardProtocolT1       = 2
 	scardPCIT1            = 0
 	maxBufferSizeExtended = (4 + 3 + (1 << 16) + 3 + 2)
@@ -122,7 +125,7 @@ func (c *scContext) ListReaders() ([]string, error) {
 	return readers, nil
 }
 
-func (c *scContext) Connect(reader string) (*scHandle, error) {
+func (c *scContext) Connect(reader string, mode ShareMode) (*scHandle, error) {
 	var (
 		handle         syscall.Handle
 		activeProtocol uint16
@@ -131,10 +134,14 @@ func (c *scContext) Connect(reader string) (*scHandle, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid reader string: %v", err)
 	}
+	share := uintptr(scardShareExclusive)
+	if mode == Shared {
+		share = scardShareShared
+	}
 	r0, _, _ := procSCardConnectW.Call(
 		uintptr(c.ctx),
 		uintptr(unsafe.Pointer(readerPtr)),
-		scardShareExclusive,
+		share,
 		scardProtocolT1,
 		uintptr(unsafe.Pointer(&handle)),
 		uintptr(activeProtocol),
@@ -149,8 +156,15 @@ type scHandle struct {
 	handle syscall.Handle
 }
 
-func (h *scHandle) Close() error {
-	r0, _, _ := procSCardDisconnect.Call(uintptr(h.handle), scardLeaveCard)
+func (h *scHandle) Close(d Disposition) error {
+	disposition := uintptr(scardLeaveCard)
+	switch d {
+	case ResetCard:
+		disposition = scardResetCard
+	case UnpowerCard:
+		disposition = scardUnpowerCard
+	}
+	r0, _, _ := procSCardDisconnect.Call(uintptr(h.handle), disposition)
 	return scCheck(r0)
 }
 

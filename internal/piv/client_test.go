@@ -119,11 +119,11 @@ func (tg target) open(t *testing.T) *piv.YubiKey {
 // version (0.0.1).
 func (tg target) prerelease(t *testing.T) bool {
 	t.Helper()
-	conn, err := tg.backend.Connect(tg.reader)
+	conn, err := tg.backend.Connect(tg.reader, piv.Exclusive)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer conn.Close(piv.LeaveCard)
 	if err := conn.Begin(); err != nil {
 		t.Fatal(err)
 	}

@@ -78,11 +78,11 @@ func (g *guard) Readers() ([]string, error) {
 	return nil, nil
 }
 
-func (g *guard) Connect(reader string) (piv.Conn, error) {
+func (g *guard) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
 	if g.reader != "" && reader != g.reader {
 		return nil, fmt.Errorf("hwtest: reader %q is not the reader of test key %d", reader, g.serial)
 	}
-	c, err := g.b.Connect(reader)
+	c, err := g.b.Connect(reader, mode)
 	if err != nil {
 		return nil, err
 	}

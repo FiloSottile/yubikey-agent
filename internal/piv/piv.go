@@ -121,7 +121,7 @@ type YubiKey struct {
 
 // Close releases the connection to the smart card.
 func (yk *YubiKey) Close() error {
-	return yk.conn.Close()
+	return yk.conn.Close(LeaveCard)
 }
 
 // Open connects to a YubiKey smart card.
@@ -156,17 +156,17 @@ func (c *Client) Cards() ([]string, error) {
 
 // Open connects to the YubiKey in the named reader.
 func (c *Client) Open(card string) (*YubiKey, error) {
-	conn, err := c.backend().Connect(card)
+	conn, err := c.backend().Connect(card, Exclusive)
 	if err != nil {
 		return nil, err
 	}
 	if err := conn.Begin(); err != nil {
-		conn.Close()
+		conn.Close(LeaveCard)
 		return nil, fmt.Errorf("beginning smart card transaction: %w", err)
 	}
 	tx := &scTx{conn}
 	if err := ykSelectApplication(tx, aidPIV[:]); err != nil {
-		conn.Close()
+		conn.Close(LeaveCard)
 		return nil, fmt.Errorf("selecting piv applet: %w", err)
 	}
 
