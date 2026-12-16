@@ -168,3 +168,19 @@ func TestSetupManagementKey(t *testing.T) {
 		}
 	})
 }
+
+// TestSetupYubiKeyManager verifies that setup sets the pivman flag so YubiKey
+// Manager knows to read the management key from PIN-protected metadata.
+func TestSetupYubiKeyManager(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		e.setup("hunter22")
+		yk := e.otherProgram()
+		if err := yk.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		defer yk.End()
+		if stored, err := yk.ManagementKeyStored(); err != nil || !stored {
+			t.Errorf("after setup, ManagementKeyStored() = %v, %v, want true", stored, err)
+		}
+	})
+}

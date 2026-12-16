@@ -126,6 +126,15 @@ func runSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) er
 	if _, err := rand.Read(key); err != nil {
 		return err
 	}
+	// Mark the management key as PIN-protected for YubiKey Manager before
+	// rotating it: if 0x5FFF00 holds unexpected data and fails, we haven't yet
+	// replaced the management key with an unstored random value.
+	if _, err := yk.ManagementKeyStored(); err != nil {
+		return fmt.Errorf("Failed to read the YubiKey Manager data: %w", err)
+	}
+	if err := yk.SetManagementKeyStored(piv.DefaultManagementKey); err != nil {
+		return errDefault("Management Key")
+	}
 	if err := yk.SetManagementKey(piv.DefaultManagementKey, key); err != nil {
 		return errDefault("Management Key")
 	}
