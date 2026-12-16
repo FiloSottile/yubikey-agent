@@ -105,6 +105,18 @@ func TestListNoCertificate(t *testing.T) {
 	})
 }
 
+// TestListNoYubiKey verifies that List returns an empty list (not an error)
+// when no YubiKey is plugged in.
+func TestListNoYubiKey(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		e.setup("hunter22")
+		e.card.Unplug()
+		if keys := e.keys(); len(keys) != 0 {
+			t.Errorf("the agent lists %d keys, want none", len(keys))
+		}
+	})
+}
+
 // brokenBackend simulates an unavailable PC/SC service.
 type brokenBackend struct{ piv.Backend }
 

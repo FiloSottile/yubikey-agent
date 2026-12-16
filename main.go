@@ -189,13 +189,16 @@ func (a *Agent) connectToYK() (*piv.YubiKey, error) {
 	return yk, nil
 }
 
+// errNoYubiKey is returned when no smart card readers are present.
+var errNoYubiKey = errors.New("no YubiKey detected")
+
 func openYK(client *piv.Client) (yk *piv.YubiKey, err error) {
 	cards, err := client.Cards()
 	if err != nil {
 		return nil, err
 	}
 	if len(cards) == 0 {
-		return nil, errors.New("no YubiKey detected")
+		return nil, errNoYubiKey
 	}
 	// TODO: support multiple YubiKeys. For now, select the first one that opens
 	// successfully, to skip any internal unused smart card readers.
@@ -233,13 +236,17 @@ func (a *Agent) getPIN() (string, error) {
 
 // List returns the SSH public key stored on the YubiKey.
 //
-// If the YubiKey has not been set up, List returns an empty list rather than
-// an error, because some SSH clients abort authentication entirely when an
-// agent returns an error from List.
+// If no YubiKey is plugged in or the YubiKey has not been set up, List returns
+// an empty list rather than an error, because some SSH clients abort
+// authentication entirely when an agent fails to list keys. PC/SC and card
+// errors are still returned so real failures remain visible.
 func (a *Agent) List() ([]*agent.Key, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := a.ensureYK(); err != nil {
+	if err := a.ensureYK(); errors.Is(err, errNoYubiKey) {
+		log.Println("No YubiKey detected.")
+		return nil, nil
+	} else if err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
 
@@ -279,7 +286,9 @@ func getPublicKey(yk *piv.YubiKey, slot piv.Slot) (ssh.PublicKey, error) {
 func (a *Agent) Signers() ([]ssh.Signer, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := a.ensureYK(); err != nil {
+	if err := a.ensureYK(); errors.Is(err, errNoYubiKey) {
+		return nil, nil
+	} else if err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
 
