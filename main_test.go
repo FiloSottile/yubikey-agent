@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"filippo.io/yubikey-agent/internal/fakeyk"
@@ -222,6 +223,32 @@ func TestReplug(t *testing.T) {
 		}
 		if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
 			t.Errorf("the PIN prompts were %v, want one before and one after", got)
+		}
+	})
+}
+
+// TestConcurrent verifies that concurrent clients are handled safely and only
+// trigger a single PIN prompt.
+func TestConcurrent(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.setup("hunter22")[0]
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				if !sameKeys(e.keys(), []ssh.PublicKey{key}) {
+					t.Error("a client got another list of keys")
+				}
+				if err := e.sign(key); err != nil {
+					t.Errorf("signature: %v", err)
+				}
+			})
+		}
+		wg.Wait()
+		if got := e.prompts(); len(got) != 1 {
+			t.Errorf("the user was asked for the PIN %d times, want once", len(got))
+		}
+		if got := e.card.Touches(); got != 8 {
+			t.Errorf("the YubiKey was touched %d times for 8 signatures", got)
 		}
 	})
 }

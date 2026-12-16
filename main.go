@@ -318,12 +318,15 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		a.touchNotification = time.NewTimer(5 * time.Second)
+		// Capture timer locally so the goroutine never races with or stops the
+		// next signature's timer after SignWithFlags returns.
+		timer := time.NewTimer(5 * time.Second)
+		a.touchNotification = timer
 		go func() {
 			select {
-			case <-a.touchNotification.C:
+			case <-timer.C:
 			case <-ctx.Done():
-				a.touchNotification.Stop()
+				timer.Stop()
 				return
 			}
 			if a.notify != nil {
