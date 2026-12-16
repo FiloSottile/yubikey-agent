@@ -62,9 +62,16 @@ func main() {
 		log.SetFlags(0)
 		yk := connectForSetup()
 		if *resetFlag {
-			runReset(yk)
+			if err := runReset(yk, os.Stdin, os.Stdout); err != nil {
+				log.Fatalln(err)
+			}
 		}
-		runSetup(yk)
+		readPIN := func() ([]byte, error) {
+			return term.ReadPassword(int(os.Stdin.Fd()))
+		}
+		if err := runSetup(yk, os.Stdout, readPIN); err != nil {
+			log.Fatalln(err)
+		}
 	} else {
 		if *socketPath == "" {
 			flag.Usage()
@@ -118,6 +125,17 @@ func runAgent(socketPath string) {
 }
 
 type Agent struct {
+	// client opens YubiKeys. The zero value uses the system PC/SC service.
+	client piv.Client
+
+	// prompt asks the user for the PIN of the YubiKey with the given serial
+	// number and remaining retries. If nil, defaults to the system pinentry.
+	prompt func(serial uint32, retries int) (string, error)
+
+	// notify displays a user notification. If nil, defaults to desktop
+	// notifications via showNotification.
+	notify func(message string)
+
 	mu     sync.Mutex
 	yk     *piv.YubiKey
 	serial uint32
@@ -160,7 +178,7 @@ func (a *Agent) ensureYK() error {
 }
 
 func (a *Agent) connectToYK() (*piv.YubiKey, error) {
-	yk, err := openYK()
+	yk, err := openYK(&a.client)
 	if err != nil {
 		return nil, err
 	}
@@ -170,8 +188,8 @@ func (a *Agent) connectToYK() (*piv.YubiKey, error) {
 	return yk, nil
 }
 
-func openYK() (yk *piv.YubiKey, err error) {
-	cards, err := piv.Cards()
+func openYK(client *piv.Client) (yk *piv.YubiKey, err error) {
+	cards, err := client.Cards()
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +199,7 @@ func openYK() (yk *piv.YubiKey, err error) {
 	// TODO: support multiple YubiKeys. For now, select the first one that opens
 	// successfully, to skip any internal unused smart card readers.
 	for _, card := range cards {
-		yk, err = piv.Open(card)
+		yk, err = client.Open(card)
 		if err == nil {
 			return
 		}
@@ -206,6 +224,9 @@ func (a *Agent) getPIN() (string, error) {
 		defer a.touchNotification.Reset(5 * time.Second)
 	}
 	r, _ := a.yk.Retries()
+	if a.prompt != nil {
+		return a.prompt(a.serial, r)
+	}
 	return getPIN(a.serial, r)
 }
 
@@ -303,6 +324,10 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 			case <-a.touchNotification.C:
 			case <-ctx.Done():
 				a.touchNotification.Stop()
+				return
+			}
+			if a.notify != nil {
+				a.notify("Waiting for YubiKey touch...")
 				return
 			}
 			showNotification("Waiting for YubiKey touch...")

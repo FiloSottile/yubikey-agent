@@ -15,15 +15,14 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
-	"os"
 	"runtime/debug"
 	"time"
 
 	"filippo.io/yubikey-agent/internal/piv"
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/term"
 )
 
 // Version can be set at link time to override debug.BuildInfo.Main.Version,
@@ -43,98 +42,96 @@ func init() {
 }
 
 func connectForSetup() *piv.YubiKey {
-	yk, err := openYK()
+	yk, err := openYK(&piv.Client{})
 	if err != nil {
 		log.Fatalln("Failed to connect to the YubiKey:", err)
 	}
 	return yk
 }
 
-func runReset(yk *piv.YubiKey) {
-	fmt.Print(`Do you want to reset the PIV applet? This will delete all PIV keys. Type "delete": `)
+// runReset reads confirmation from in and resets the YubiKey's PIV applet.
+func runReset(yk *piv.YubiKey, in io.Reader, out io.Writer) error {
+	fmt.Fprint(out, `Do you want to reset the PIV applet? This will delete all PIV keys. Type "delete": `)
 	var res string
-	if _, err := fmt.Scanln(&res); err != nil {
-		log.Fatalln("Failed to read response:", err)
+	if _, err := fmt.Fscanln(in, &res); err != nil {
+		return fmt.Errorf("Failed to read response: %w", err)
 	}
 	if res != "delete" {
-		log.Fatalln("Aborting...")
+		return errors.New("Aborting...")
 	}
 
-	fmt.Println("Resetting YubiKey PIV applet...")
+	fmt.Fprintln(out, "Resetting YubiKey PIV applet...")
 	if err := yk.Reset(); err != nil {
-		log.Fatalln("Failed to reset YubiKey:", err)
+		return fmt.Errorf("Failed to reset YubiKey: %w", err)
 	}
+	return nil
 }
 
-func runSetup(yk *piv.YubiKey) {
+const wipeAdvice = "If you want to wipe all PIV keys and start fresh,\n" +
+	"use --really-delete-all-piv-keys ⚠️"
+
+// errDefault returns a user-facing error indicating that the default PIN, PUK,
+// or management key did not work.
+func errDefault(what string) error {
+	return errors.New("‼️  The default " + what + " did not work\n" +
+		"\n" +
+		"If you know what you're doing, reset PIN, PUK, and\n" +
+		"Management Key to the defaults before retrying.\n" +
+		"\n" + wipeAdvice)
+}
+
+// runSetup initializes an unconfigured YubiKey with a new management key,
+// PIN/PUK (read twice via readPIN), and SSH key, writing instructions and the
+// resulting public key to out. Returned errors are formatted for direct display
+// to the user and may span multiple lines.
+func runSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) error {
 	if _, err := yk.Certificate(piv.SlotAuthentication); err == nil {
-		log.Println("‼️  This YubiKey looks already setup")
-		log.Println("")
-		log.Println("If you want to wipe all PIV keys and start fresh,")
-		log.Fatalln("use --really-delete-all-piv-keys ⚠️")
+		return errors.New("‼️  This YubiKey looks already setup\n\n" + wipeAdvice)
 	} else if !errors.Is(err, piv.ErrNotFound) {
-		log.Fatalln("Failed to access authentication slot:", err)
+		return fmt.Errorf("Failed to access authentication slot: %w", err)
 	}
 
-	fmt.Println("🔐 The PIN is up to 8 numbers, letters, or symbols. Not just numbers!")
-	fmt.Println("❌ The key will be lost if the PIN and PUK are locked after 3 incorrect tries.")
-	fmt.Println("")
-	fmt.Print("Choose a new PIN/PUK: ")
-	pin, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Print("\n")
+	fmt.Fprintln(out, "🔐 The PIN is up to 8 numbers, letters, or symbols. Not just numbers!")
+	fmt.Fprintln(out, "❌ The key will be lost if the PIN and PUK are locked after 3 incorrect tries.")
+	fmt.Fprintln(out, "")
+	fmt.Fprint(out, "Choose a new PIN/PUK: ")
+	pin, err := readPIN()
+	fmt.Fprint(out, "\n")
 	if err != nil {
-		log.Fatalln("Failed to read PIN:", err)
+		return fmt.Errorf("Failed to read PIN: %w", err)
 	}
 	if len(pin) < 6 || len(pin) > 8 {
-		log.Fatalln("The PIN needs to be 6-8 characters.")
+		return errors.New("The PIN needs to be 6-8 characters.")
 	}
-	fmt.Print("Repeat PIN/PUK: ")
-	repeat, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Print("\n")
+	fmt.Fprint(out, "Repeat PIN/PUK: ")
+	repeat, err := readPIN()
+	fmt.Fprint(out, "\n")
 	if err != nil {
-		log.Fatalln("Failed to read PIN:", err)
+		return fmt.Errorf("Failed to read PIN: %w", err)
 	} else if !bytes.Equal(repeat, pin) {
-		log.Fatalln("PINs don't match!")
+		return errors.New("PINs don't match!")
 	}
 
-	fmt.Println("")
-	fmt.Println("🧪 Reticulating splines...")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "🧪 Reticulating splines...")
 
 	key := make([]byte, 24)
 	if _, err := rand.Read(key); err != nil {
-		log.Fatal(err)
+		return err
 	}
 	if err := yk.SetManagementKey(piv.DefaultManagementKey, key); err != nil {
-		log.Println("‼️  The default Management Key did not work")
-		log.Println("")
-		log.Println("If you know what you're doing, reset PIN, PUK, and")
-		log.Println("Management Key to the defaults before retrying.")
-		log.Println("")
-		log.Println("If you want to wipe all PIV keys and start fresh,")
-		log.Fatalln("use --really-delete-all-piv-keys ⚠️")
+		return errDefault("Management Key")
 	}
 	if err := yk.SetMetadata(key, &piv.Metadata{
 		ManagementKey: &key,
 	}); err != nil {
-		log.Fatalln("Failed to store the Management Key on the device:", err)
+		return fmt.Errorf("Failed to store the Management Key on the device: %w", err)
 	}
 	if err := yk.SetPIN(piv.DefaultPIN, string(pin)); err != nil {
-		log.Println("‼️  The default PIN did not work")
-		log.Println("")
-		log.Println("If you know what you're doing, reset PIN, PUK, and")
-		log.Println("Management Key to the defaults before retrying.")
-		log.Println("")
-		log.Println("If you want to wipe all PIV keys and start fresh,")
-		log.Fatalln("use --really-delete-all-piv-keys ⚠️")
+		return errDefault("PIN")
 	}
 	if err := yk.SetPUK(piv.DefaultPUK, string(pin)); err != nil {
-		log.Println("‼️  The default PUK did not work")
-		log.Println("")
-		log.Println("If you know what you're doing, reset PIN, PUK, and")
-		log.Println("Management Key to the defaults before retrying.")
-		log.Println("")
-		log.Println("If you want to wipe all PIV keys and start fresh,")
-		log.Fatalln("use --really-delete-all-piv-keys ⚠️")
+		return errDefault("PUK")
 	}
 
 	pub, err := yk.GenerateKey(key, piv.SlotAuthentication, piv.Key{
@@ -143,12 +140,12 @@ func runSetup(yk *piv.YubiKey) {
 		TouchPolicy: piv.TouchPolicyAlways,
 	})
 	if err != nil {
-		log.Fatalln("Failed to generate key:", err)
+		return fmt.Errorf("Failed to generate key: %w", err)
 	}
 
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		log.Fatalln("Failed to generate parent key:", err)
+		return fmt.Errorf("Failed to generate parent key: %w", err)
 	}
 	parent := &x509.Certificate{
 		Subject: pkix.Name{
@@ -168,32 +165,33 @@ func runSetup(yk *piv.YubiKey) {
 	}
 	certBytes, err := x509.CreateCertificate(rand.Reader, template, parent, pub, priv)
 	if err != nil {
-		log.Fatalln("Failed to generate certificate:", err)
+		return fmt.Errorf("Failed to generate certificate: %w", err)
 	}
 	cert, err := x509.ParseCertificate(certBytes)
 	if err != nil {
-		log.Fatalln("Failed to parse certificate:", err)
+		return fmt.Errorf("Failed to parse certificate: %w", err)
 	}
 	if err := yk.SetCertificate(key, piv.SlotAuthentication, cert); err != nil {
-		log.Fatalln("Failed to store certificate:", err)
+		return fmt.Errorf("Failed to store certificate: %w", err)
 	}
 
 	sshKey, err := ssh.NewPublicKey(pub)
 	if err != nil {
-		log.Fatalln("Failed to generate public key:", err)
+		return fmt.Errorf("Failed to generate public key: %w", err)
 	}
 
-	fmt.Println("")
-	fmt.Println("✅ Done! This YubiKey is secured and ready to go.")
-	fmt.Println("🤏 When the YubiKey blinks, touch it to authorize the login.")
-	fmt.Println("")
-	fmt.Println("🔑 Here's your new shiny SSH public key:")
-	os.Stdout.Write(ssh.MarshalAuthorizedKey(sshKey))
-	fmt.Println("")
-	fmt.Println("Next steps: ensure yubikey-agent is running via launchd/systemd/...,")
-	fmt.Println(`set the SSH_AUTH_SOCK environment variable, and test with "ssh-add -L"`)
-	fmt.Println("")
-	fmt.Println("💭 Remember: everything breaks, have a backup plan for when this YubiKey does.")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "✅ Done! This YubiKey is secured and ready to go.")
+	fmt.Fprintln(out, "🤏 When the YubiKey blinks, touch it to authorize the login.")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "🔑 Here's your new shiny SSH public key:")
+	out.Write(ssh.MarshalAuthorizedKey(sshKey))
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "Next steps: ensure yubikey-agent is running via launchd/systemd/...,")
+	fmt.Fprintln(out, `set the SSH_AUTH_SOCK environment variable, and test with "ssh-add -L"`)
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "💭 Remember: everything breaks, have a backup plan for when this YubiKey does.")
+	return nil
 }
 
 func randomSerialNumber() *big.Int {
