@@ -212,6 +212,13 @@ func (yk *YubiKey) Version() (Version, error) {
 	}, nil
 }
 
+// Ping checks that the card is still reachable on this connection by sending
+// GET VERSION, which does not alter card state or PIN verification.
+func (yk *YubiKey) Ping() error {
+	_, err := ykVersion(yk.tx)
+	return err
+}
+
 // Serial returns the YubiKey's serial number.
 //
 // On YubiKeys older than 5.0.0, this temporarily switches to the OTP applet,

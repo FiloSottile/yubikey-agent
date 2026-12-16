@@ -61,6 +61,7 @@ var clientTests = []struct {
 	{"Algorithms", testAlgorithms},
 	{"Reset", testReset},
 	{"KeepsPIN", testKeepsPIN},
+	{"Ping", testPing},
 }
 
 // TestClient runs clientTests against every fake firmware profile.
@@ -569,5 +570,26 @@ func testKeepsPIN(t *testing.T, tg target) {
 	}
 	if !verified(t, yk) {
 		t.Error("after a second Version, the PIN is not verified")
+	}
+}
+
+// testPing verifies that Ping succeeds on a live connection without clearing
+// PIN verification and fails after the connection is closed.
+func testPing(t *testing.T, tg target) {
+	yk := tg.open(t)
+	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.Ping(); err != nil {
+		t.Errorf("Ping(): %v", err)
+	}
+	if !verified(t, yk) {
+		t.Error("after Ping, the PIN is not verified")
+	}
+	if err := yk.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.Ping(); err == nil {
+		t.Error("Ping() worked on a closed connection")
 	}
 }
