@@ -90,6 +90,12 @@ func runSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) er
 	} else if !errors.Is(err, piv.ErrNotFound) {
 		return fmt.Errorf("Failed to access authentication slot: %w", err)
 	}
+	if hasKey, _ := slotHasKey(yk, piv.SlotAuthentication); hasKey {
+		return errors.New("‼️  This YubiKey already has a key in slot 9a, with no certificate\n" +
+			"\n" +
+			"yubikey-agent can't use that key, and setup would replace it.\n" +
+			"\n" + wipeAdvice)
+	}
 
 	fmt.Fprintln(out, "🔐 The PIN is up to 8 numbers, letters, or symbols. Not just numbers!")
 	fmt.Fprintln(out, "❌ The key will be lost if the PIN and PUK are locked after 3 incorrect tries.")

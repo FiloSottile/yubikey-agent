@@ -8,8 +8,11 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"strings"
 	"testing"
+
+	"filippo.io/yubikey-agent/internal/piv"
 )
 
 // TestSetupTwice verifies that setup refuses an already-configured YubiKey
@@ -75,6 +78,47 @@ func TestSetupReset(t *testing.T) {
 		}
 		if err := e.sign(keys[0]); err != nil {
 			t.Errorf("signature after the second setup: %v", err)
+		}
+	})
+}
+
+// TestSetupKeyNoCertificate verifies that setup refuses to overwrite an
+// uncertificated key in slot 9a on firmware supporting GET METADATA.
+func TestSetupKeyNoCertificate(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		if !e.metadata() {
+			t.Skip("this firmware can't tell that a slot holds a key")
+		}
+		key := e.otherProgramKey()
+		out, err := e.runSetup("hunter22", "hunter22")
+		if err == nil {
+			t.Fatalf("setup replaced a key:\n%s", out)
+		}
+		if !strings.Contains(err.Error(), "--really-delete-all-piv-keys") {
+			t.Errorf("the error doesn't say how to start over: %v", err)
+		}
+		if strings.Contains(out, "PIN") {
+			t.Errorf("setup asked for a PIN before it refused:\n%s", out)
+		}
+
+		yk, err := openYK(&e.agent.client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := yk.KeyInfo(piv.SlotAuthentication)
+		yk.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !key.(*ecdsa.PublicKey).Equal(info.PublicKey) {
+			t.Error("the key in slot 9a changed")
+		}
+
+		if err := e.runReset("delete"); err != nil {
+			t.Fatalf("reset: %v", err)
+		}
+		if err := e.sign(e.setup("hunter22")[0]); err != nil {
+			t.Errorf("signature after reset and setup: %v", err)
 		}
 	})
 }
