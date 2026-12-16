@@ -139,8 +139,7 @@ func (a *Agent) serveConn(c net.Conn) {
 func healthy(yk *piv.YubiKey) bool {
 	// We can't use Serial because it locks the session on older firmwares, and
 	// can't use Retries because it fails when the session is unlocked.
-	_, err := yk.AttestationCertificate()
-	return err == nil
+	return yk.Ping() == nil
 }
 
 func (a *Agent) ensureYK() error {
