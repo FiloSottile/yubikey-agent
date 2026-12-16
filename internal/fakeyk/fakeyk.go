@@ -1,0 +1,513 @@
+// Copyright 2026 Filippo Valsorda
+//
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package fakeyk implements an in-memory fake YubiKey for testing.
+//
+// A [Card] emulates a YubiKey running a specific [Firmware] profile. It
+// implements the PIV applet and the subset of other applets that a PIV client
+// interacts with. Each [Firmware] is modeled on real hardware behavior and
+// Yubico's documentation/software.
+//
+// Fidelity against real hardware is verified by running the PIV client tests
+// with the "hardware" build tag, which executes each test against both real
+// test keys and the matching fake firmware and compares the APDU exchanges.
+//
+// Any command whose behavior is not modeled returns an error wrapping
+// [ErrNotModeled] instead of guessing.
+//
+// The fake also models a YubiKey 4 firmware bug that crashes the card (see
+// [ErrCrashed]). Use [NewTest] to fail the test automatically if a card
+// crashes.
+package fakeyk
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+
+	"filippo.io/yubikey-agent/internal/piv"
+)
+
+// ErrNotModeled is returned when the fake does not model the response to a
+// command.
+var ErrNotModeled = errors.New("fakeyk: not modeled")
+
+func notModeled(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrNotModeled, fmt.Sprintf(format, args...))
+}
+
+// ErrCrashed is returned when a command triggers a modeled firmware crash that
+// makes the card unresponsive.
+//
+// On YubiKey 4 (< 5.0), modifying or deleting a data object crashes the card
+// if another object larger than 2805 bytes was written after it. The target
+// object is deleted (even on an overwrite) while other objects remain intact.
+// The fake reproduces this bug with three simplifications:
+//
+//   - The current connection fails permanently, while a new connection can
+//     reach the card immediately (real hardware takes 0.3–4.4s to recover).
+//   - After a crash, modifying or deleting any existing object returns
+//     [ErrNotModeled] until PIV is reset, because real hardware's post-crash
+//     object layout can trigger unexpected crashes.
+//   - Real hardware occasionally hangs on a PIV reset after a crash until
+//     replugged; the fake always accepts the reset.
+var ErrCrashed = errors.New("fakeyk: the card stopped answering")
+
+// Firmware describes the behavior of a specific YubiKey firmware version,
+// modeled on a real device (including its USB interface configuration).
+type Firmware struct {
+	version [3]byte
+
+	// formFactor is the form factor byte included in attestation certificates,
+	// or 0 if omitted.
+	formFactor byte
+	// attestationCA reports whether the attestation certificate includes the
+	// BasicConstraints CA:TRUE extension.
+	attestationCA bool
+	// otp reports whether the OTP applet is enabled and selectable.
+	otp bool
+
+	// chunk is the maximum response payload size per APDU before chaining.
+	chunk int
+	// moreZero reports whether SW2 is 0x00 (instead of 0xff) in a 0x61xx
+	// status word when more than 255 response bytes remain.
+	moreZero bool
+
+	// serialInPIV reports whether the PIV applet supports GET SERIAL;
+	// otherwise the serial number must be read from the OTP applet.
+	serialInPIV bool
+	// metadata reports whether the PIV applet supports GET METADATA.
+	metadata bool
+	// aesManagementKey reports whether AES management keys are supported.
+	aesManagementKey bool
+	// tdesManagementKey reports whether 3DES management keys are supported.
+	tdesManagementKey bool
+	// defaultManagementAlg is the algorithm of the factory default management key.
+	defaultManagementAlg byte
+	// ed25519 reports whether slots support Ed25519 keys.
+	ed25519 bool
+
+	// logout reports whether VERIFY with P1=0xff clears PIN verification.
+	logout bool
+	// wrongPINForgets reports whether a failed VERIFY clears a previously
+	// verified PIN.
+	wrongPINForgets bool
+	// selectForgets reports whether re-selecting the already active PIV applet
+	// clears PIN and management key authentication.
+	selectForgets bool
+	// failedSelectDeselects reports whether a failed SELECT clears the
+	// currently selected applet.
+	failedSelectDeselects bool
+	// readsAgePIN reports whether GET DATA or an empty VERIFY invalidates the
+	// immediately-preceding VERIFY required by keys with PINPolicyAlways.
+	readsAgePIN bool
+	// maxCommand is the maximum total command payload size across chained
+	// APDUs (leaving 3063 bytes for a data object's value).
+	maxCommand int
+	// storage is the total shared data-object storage in bytes. Each stored
+	// object consumes 7 bytes of overhead beyond its GET DATA response; the
+	// attestation certificate counts toward this limit.
+	storage int
+	// fragileObject is the size threshold (in bytes) for the [ErrCrashed] bug:
+	// modifying or deleting an object crashes if a newer object exceeds this
+	// size. Zero disables the bug.
+	fragileObject int
+}
+
+// Supported firmware profiles.
+var (
+	// Firmware437 models a YubiKey 4 with OTP, U2F, and CCID enabled.
+	Firmware437 = &Firmware{
+		version:               [3]byte{4, 3, 7},
+		otp:                   true,
+		chunk:                 254,
+		tdesManagementKey:     true,
+		defaultManagementAlg:  alg3DES,
+		selectForgets:         true,
+		failedSelectDeselects: true,
+		readsAgePIN:           true,
+		maxCommand:            3072,
+		storage:               51193,
+		fragileObject:         2805,
+	}
+	// Firmware571 models a YubiKey 5Ci with FIDO and CCID enabled.
+	Firmware571 = &Firmware{
+		version:              [3]byte{5, 7, 1},
+		formFactor:           0x05,
+		attestationCA:        true,
+		chunk:                256,
+		moreZero:             true,
+		serialInPIV:          true,
+		metadata:             true,
+		aesManagementKey:     true,
+		tdesManagementKey:    true,
+		defaultManagementAlg: algAES192,
+		ed25519:              true,
+		logout:               true,
+		wrongPINForgets:      true,
+		maxCommand:           3072,
+		storage:              51193,
+	}
+)
+
+// Firmwares returns all supported firmware profiles.
+func Firmwares() []*Firmware {
+	return []*Firmware{Firmware437, Firmware571}
+}
+
+// String returns the firmware version formatted as "major.minor.patch".
+func (f *Firmware) String() string {
+	return fmt.Sprintf("%d.%d.%d", f.version[0], f.version[1], f.version[2])
+}
+
+// Version returns the firmware version.
+func (f *Firmware) Version() piv.Version {
+	return piv.Version{Major: int(f.version[0]), Minor: int(f.version[1]), Patch: int(f.version[2])}
+}
+
+// Card is an in-memory fake YubiKey. Its state persists across connections,
+// matching a physical YubiKey that stays plugged in.
+type Card struct {
+	fw     *Firmware
+	serial uint32
+
+	mu        sync.Mutex
+	connected bool
+	touches   int
+	crashes   []string
+
+	// attestCert is the device attestation certificate, which survives PIV resets.
+	attestCert []byte
+
+	pivState
+	session
+}
+
+// New returns a Card initialized to factory defaults.
+func New(fw *Firmware, serial uint32) *Card {
+	c := &Card{fw: fw, serial: serial}
+	c.initAttestation()
+	c.resetPIV()
+	return c
+}
+
+// Firmware returns the card's firmware profile.
+func (c *Card) Firmware() *Firmware { return c.fw }
+
+// Serial returns the card's serial number.
+func (c *Card) Serial() uint32 { return c.serial }
+
+// NewTest is like [New], but registers a test cleanup that fails the test if
+// the card ever crashes (see [ErrCrashed]).
+func NewTest(t TB, fw *Firmware, serial uint32) *Card {
+	c := New(fw, serial)
+	t.Cleanup(func() {
+		t.Helper()
+		for _, crash := range c.Crashes() {
+			t.Errorf("the fake YubiKey crashed: %s", crash)
+		}
+	})
+	return c
+}
+
+// TB is the subset of [testing.TB] required by [NewTest].
+type TB interface {
+	Helper()
+	Errorf(format string, args ...any)
+	Cleanup(func())
+}
+
+// Crashes returns descriptions of all crashes recorded on the card.
+func (c *Card) Crashes() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.crashes)
+}
+
+// crash simulates a power loss on the card, records the crash, and returns an
+// error wrapping ErrCrashed.
+func (c *Card) crash(format string, args ...any) error {
+	what := fmt.Sprintf(format, args...)
+	c.crashes = append(c.crashes, what)
+	c.session = session{}
+	return fmt.Errorf("%w: %s", ErrCrashed, what)
+}
+
+// Touches returns the number of operations that required a physical touch.
+// The fake automatically satisfies touch prompts immediately.
+func (c *Card) Touches() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.touches
+}
+
+// NewBackend returns a [piv.Backend] exposing one reader per card.
+func NewBackend(cards ...*Card) piv.Backend {
+	return &backend{cards: cards}
+}
+
+type backend struct {
+	cards []*Card
+}
+
+func (b *backend) readerName(i int) string {
+	if i == 0 {
+		return "Yubico YubiKey FIDO+CCID"
+	}
+	return fmt.Sprintf("Yubico YubiKey FIDO+CCID %02d", i)
+}
+
+func (b *backend) Readers() ([]string, error) {
+	var names []string
+	for i := range b.cards {
+		names = append(names, b.readerName(i))
+	}
+	return names, nil
+}
+
+func (b *backend) Connect(reader string) (piv.Conn, error) {
+	for i, c := range b.cards {
+		if b.readerName(i) != reader {
+			continue
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.connected {
+			return nil, errors.New("fakeyk: the card is in use by another connection")
+		}
+		c.connected = true
+		return &conn{card: c}, nil
+	}
+	return nil, fmt.Errorf("fakeyk: no reader named %q", reader)
+}
+
+type conn struct {
+	card    *Card
+	closed  bool
+	crashed error // non-nil once a command on this connection crashes the card
+}
+
+func (c *conn) Begin() error { return c.check() }
+
+func (c *conn) End() error { return c.check() }
+
+func (c *conn) check() error {
+	c.card.mu.Lock()
+	defer c.card.mu.Unlock()
+	if c.closed {
+		return errors.New("fakeyk: connection is closed")
+	}
+	return c.crashed
+}
+
+func (c *conn) Transmit(cmd []byte) ([]byte, error) {
+	c.card.mu.Lock()
+	defer c.card.mu.Unlock()
+	if c.closed {
+		return nil, errors.New("fakeyk: connection is closed")
+	}
+	if c.crashed != nil {
+		return nil, c.crashed
+	}
+	resp, err := c.card.transmit(cmd)
+	if errors.Is(err, ErrCrashed) {
+		c.crashed = err
+	}
+	return resp, err
+}
+
+func (c *conn) Close() error {
+	c.card.mu.Lock()
+	defer c.card.mu.Unlock()
+	if c.closed {
+		return errors.New("fakeyk: connection is closed")
+	}
+	c.closed = true
+	c.card.connected = false
+	return nil
+}
+
+// session holds volatile state that is cleared on power loss.
+type session struct {
+	applet applet
+
+	chain   []byte // accumulated payload of an in-progress chained command
+	pending []byte // remaining response bytes waiting for GET RESPONSE
+
+	pivSession
+}
+
+type applet int
+
+const (
+	appletNone applet = iota
+	appletPIV
+	appletOTP
+	appletManagement
+)
+
+var (
+	aidPIV        = []byte{0xa0, 0x00, 0x00, 0x03, 0x08}
+	aidOTP        = []byte{0xa0, 0x00, 0x00, 0x05, 0x27, 0x20, 0x01}
+	aidManagement = []byte{0xa0, 0x00, 0x00, 0x05, 0x27, 0x47, 0x11, 0x17}
+	// aidNone is an unknown AID used by tests to exercise failed SELECTs.
+	aidNone = []byte{0xa0, 0x00, 0x00, 0x03, 0x09}
+)
+
+// Status words.
+const (
+	swOK                   = 0x9000
+	swWrongLength          = 0x6700
+	swMoreData             = 0x6100 // low byte is remaining response length (0x00 or 0xff if >255)
+	swVerifyFailed         = 0x63c0 // low nibble is remaining retry count
+	swSecurityStatus       = 0x6982
+	swAuthMethodBlocked    = 0x6983
+	swConditionsNotMet     = 0x6985
+	swIncorrectData        = 0x6a80
+	swFileNotFound         = 0x6a82
+	swNotEnoughMemory      = 0x6a84
+	swReferenceDataMissing = 0x6a88
+	swWrongParameters      = 0x6b00
+	swInsNotSupported      = 0x6d00
+)
+
+// transmit processes a command APDU. The caller must hold c.mu.
+func (c *Card) transmit(cmd []byte) ([]byte, error) {
+	if len(cmd) < 4 {
+		return nil, notModeled("command APDU of %d bytes", len(cmd))
+	}
+	cla, ins, p1, p2 := cmd[0], cmd[1], cmd[2], cmd[3]
+	var data []byte
+	if len(cmd) > 5 {
+		lc := int(cmd[4])
+		if len(cmd) != 5+lc && len(cmd) != 6+lc {
+			return nil, notModeled("command APDU with Lc %d and %d bytes", lc, len(cmd))
+		}
+		data = cmd[5 : 5+lc]
+	}
+	if cla != 0x00 && cla != 0x10 {
+		return nil, notModeled("class byte %#02x", cla)
+	}
+
+	if ins == insGetResponse {
+		if c.pending == nil {
+			return nil, notModeled("GET RESPONSE with no response left")
+		}
+		return c.respond(nil, swOK), nil
+	}
+	c.pending = nil
+
+	if c.chain != nil || cla == 0x10 {
+		data = append(c.chain, data...)
+		c.chain = nil
+	}
+	if len(data) > c.fw.maxCommand {
+		// Real hardware rejects the chunk that pushes the command past maxCommand.
+		if ins != insPutData {
+			return nil, notModeled("command %#02x with %d bytes of data", ins, len(data))
+		}
+		return c.respond(nil, swWrongLength), nil
+	}
+	if cla == 0x10 {
+		c.chain = data
+		return c.respond(nil, swOK), nil
+	}
+
+	resp, sw, err := c.dispatch(ins, p1, p2, data)
+	if err != nil {
+		return nil, err
+	}
+	return c.respond(resp, sw), nil
+}
+
+// respond formats a response APDU, buffering any excess bytes in c.pending for
+// subsequent GET RESPONSE commands.
+func (c *Card) respond(data []byte, sw uint16) []byte {
+	if sw == swOK {
+		data = append(c.pending, data...)
+		c.pending = nil
+		if len(data) > c.fw.chunk {
+			c.pending = data[c.fw.chunk:]
+			data = data[:c.fw.chunk]
+			sw = swMoreData | uint16(len(c.pending))
+			if len(c.pending) > 0xff {
+				sw = swMoreData | 0xff
+				if c.fw.moreZero {
+					sw = swMoreData
+				}
+			}
+		}
+	}
+	resp := append([]byte{}, data...)
+	return append(resp, byte(sw>>8), byte(sw))
+}
+
+func (c *Card) dispatch(ins, p1, p2 byte, data []byte) ([]byte, uint16, error) {
+	if ins == insSelect {
+		return c.selectApplet(p1, p2, data)
+	}
+	switch c.applet {
+	case appletPIV:
+		return c.piv(ins, p1, p2, data)
+	case appletOTP:
+		switch {
+		case ins == 0x01 && p1 == 0x10 && len(data) == 0:
+			return be32(c.serial), swOK, nil
+		case ins == insVerify, ins == insGenerate:
+			return nil, swInsNotSupported, nil
+		}
+		return nil, 0, notModeled("OTP application instruction %#02x %#02x", ins, p1)
+	case appletManagement:
+		return nil, 0, notModeled("management application instruction %#02x", ins)
+	default:
+		if ins == insVerify || ins == insGenerate {
+			return nil, swInsNotSupported, nil
+		}
+		return nil, 0, notModeled("instruction %#02x with no application selected", ins)
+	}
+}
+
+func (c *Card) selectApplet(p1, p2 byte, aid []byte) ([]byte, uint16, error) {
+	if p1 != 0x04 || p2 != 0x00 {
+		return nil, 0, notModeled("SELECT with parameters %#02x %#02x", p1, p2)
+	}
+	switch {
+	case hasPrefix(aid, aidPIV):
+		if c.applet != appletPIV || c.fw.selectForgets {
+			c.pivSession = pivSession{}
+		}
+		c.applet = appletPIV
+		return []byte{
+			0x61, 0x11, 0x4f, 0x06, 0x00, 0x00, 0x10, 0x00, 0x01, 0x00,
+			0x79, 0x07, 0x4f, 0x05, 0xa0, 0x00, 0x00, 0x03, 0x08,
+		}, swOK, nil
+	case hasPrefix(aid, aidOTP) && c.fw.otp:
+		c.applet = appletOTP
+		c.pivSession = pivSession{}
+		// Trailing bytes are the OTP slot status from the reference YubiKey.
+		return append(c.fw.version[:], 0x01, 0x05, 0x00, 0x05, 0x0f, 0x00, 0x00), swOK, nil
+	case hasPrefix(aid, aidManagement):
+		c.applet = appletManagement
+		c.pivSession = pivSession{}
+		return []byte("Virtual mgr - FW version " + c.fw.String()), swOK, nil
+	case hasPrefix(aid, aidOTP), hasPrefix(aid, aidNone):
+		if c.fw.failedSelectDeselects {
+			c.applet = appletNone
+			c.pivSession = pivSession{}
+		}
+		return nil, swFileNotFound, nil
+	default:
+		return nil, 0, notModeled("SELECT of application %x", aid)
+	}
+}
+
+func hasPrefix(b, prefix []byte) bool {
+	return len(b) >= len(prefix) && string(b[:len(prefix)]) == string(prefix)
+}
+
+func be32(v uint32) []byte {
+	return []byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}
+}
