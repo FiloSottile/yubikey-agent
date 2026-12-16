@@ -284,6 +284,26 @@ func TestReplug(t *testing.T) {
 	})
 }
 
+// TestForget verifies that RemoveAll ("ssh-add -D") clears PIN verification so
+// the next signature prompts for the PIN again.
+func TestForget(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.setup("hunter22")[0]
+		if err := e.sign(key); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.connect().RemoveAll(); err != nil {
+			t.Fatalf("ssh-add -D: %v", err)
+		}
+		if err := e.sign(key); err != nil {
+			t.Fatalf("signature after ssh-add -D: %v", err)
+		}
+		if got := e.prompts(); len(got) != 2 {
+			t.Errorf("the user was asked for the PIN %d times, want once before and once after", len(got))
+		}
+	})
+}
+
 // TestConcurrent verifies that concurrent clients are handled safely and only
 // trigger a single PIN prompt.
 func TestConcurrent(t *testing.T) {

@@ -216,7 +216,9 @@ func (a *Agent) Close() error {
 	defer a.mu.Unlock()
 	if a.yk != nil {
 		log.Println("Received HUP, dropping YubiKey transaction...")
-		err := a.yk.Close()
+		// Reset the card so YubiKey 5 clears PIN verification instead of
+		// keeping it cached for the next connection.
+		err := a.yk.CloseWith(piv.ResetCard)
 		a.yk = nil
 		return err
 	}
