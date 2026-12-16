@@ -1,0 +1,322 @@
+// Copyright 2026 Filippo Valsorda
+//
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file or at
+// https://developers.google.com/open-source/licenses/bsd
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"log"
+	"net"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"filippo.io/yubikey-agent/internal/fakeyk"
+	"filippo.io/yubikey-agent/internal/piv"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+)
+
+// env is a self-contained test harness pairing a fake YubiKey, an Agent, and a
+// simulated user (handling PIN prompts, notifications, and touch/unplug
+// events). Tests interact with the agent through the SSH agent protocol rather
+// than its internals:
+//
+//	e := newEnv(t, fakeyk.Firmware571)
+//	key := e.setup("hunter22")[0]
+//	if err := e.sign(key); err != nil {
+//		t.Fatal(err)
+//	}
+//	if got := e.prompts(); len(got) != 1 {
+//		t.Errorf("the user was asked for the PIN %d times, want once", len(got))
+//	}
+type env struct {
+	t *testing.T
+
+	// card is the fake YubiKey, exposed for simulating physical actions
+	// (Unplug, Plug, SetTouch, Touches).
+	card *fakeyk.Card
+
+	// agent is the Agent under test; tests talk to it via connect, keys, sign,
+	// and login.
+	agent *Agent
+
+	mu       sync.Mutex
+	pin      string   // PIN configured during setup
+	answers  []string // queued responses for upcoming PIN prompts
+	prompted []int
+	notified []string
+}
+
+// testSerial is the serial number assigned to each env's fake YubiKey.
+const testSerial = 12345678
+
+// cancel is a sentinel passed to env.answer to simulate the user cancelling
+// the PIN prompt.
+const cancel = "\x00cancel"
+
+// newEnv creates a test harness with a freshly reset, plugged-in fake YubiKey.
+func newEnv(t *testing.T, fw *fakeyk.Firmware) *env {
+	t.Helper()
+	log.SetOutput(t.Output())
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	e := &env{t: t, card: fakeyk.NewTest(t, fw, testSerial)}
+	e.agent = &Agent{
+		client: piv.Client{Backend: fakeyk.NewBackend(e.card)},
+		prompt: e.prompt,
+		notify: e.notify,
+	}
+	t.Cleanup(func() { e.agent.Close() })
+	return e
+}
+
+// eachFirmware runs f as a subtest against every firmware profile in fakeyk.
+func eachFirmware(t *testing.T, f func(t *testing.T, e *env)) {
+	for _, fw := range fakeyk.Firmwares() {
+		t.Run(fw.String(), func(t *testing.T) { f(t, newEnv(t, fw)) })
+	}
+}
+
+// prompt implements Agent.prompt for the test harness.
+func (e *env) prompt(serial uint32, retries int) (string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if serial != testSerial {
+		e.t.Errorf("the PIN prompt is for YubiKey #%d, want #%d", serial, testSerial)
+	}
+	e.prompted = append(e.prompted, retries)
+	answer := e.pin
+	if len(e.answers) > 0 {
+		answer, e.answers = e.answers[0], e.answers[1:]
+	}
+	if answer == cancel {
+		return "", errors.New("the user closed the PIN prompt")
+	}
+	return answer, nil
+}
+
+func (e *env) notify(message string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.notified = append(e.notified, message)
+}
+
+// answer queues responses for upcoming PIN prompts (including the [cancel]
+// sentinel). Once exhausted, prompts fall back to the PIN configured by setup.
+func (e *env) answer(pins ...string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.answers = pins
+}
+
+// prompts returns the remaining-retry counts passed to every PIN prompt so far.
+func (e *env) prompts() []int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.prompted)
+}
+
+// notifications returns all notification messages displayed so far.
+func (e *env) notifications() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.notified)
+}
+
+// setup runs "yubikey-agent -setup" with pin, stores pin as the default prompt
+// response, and returns the SSH public keys printed by setup.
+//
+// Because the agent holds the YubiKey exclusively, call e.agent.Close first if
+// the agent has already opened the card.
+func (e *env) setup(pin string) []ssh.PublicKey {
+	e.t.Helper()
+	out, err := e.runSetup(pin, pin)
+	if err != nil {
+		e.t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	keys := publicKeys(out)
+	if len(keys) == 0 {
+		e.t.Fatalf("setup printed no SSH public key:\n%s", out)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pin = pin
+	return keys
+}
+
+// runSetup executes runSetup with pin and repeat as the two PIN inputs,
+// returning the captured stdout and any error.
+func (e *env) runSetup(pin, repeat string) (output string, err error) {
+	e.t.Helper()
+	yk, err := openYK(&e.agent.client)
+	if err != nil {
+		e.t.Fatalf("setup can't open the YubiKey: %v", err)
+	}
+	defer yk.Close()
+	typed := []string{pin, repeat}
+	readPIN := func() ([]byte, error) {
+		if len(typed) == 0 {
+			return nil, errors.New("setup asked for the PIN a third time")
+		}
+		p := typed[0]
+		typed = typed[1:]
+		return []byte(p), nil
+	}
+	out := &bytes.Buffer{}
+	err = runSetup(yk, out, readPIN)
+	return out.String(), err
+}
+
+// runReset executes runReset with answer as the confirmation input.
+func (e *env) runReset(answer string) error {
+	e.t.Helper()
+	yk, err := openYK(&e.agent.client)
+	if err != nil {
+		e.t.Fatalf("reset can't open the YubiKey: %v", err)
+	}
+	defer yk.Close()
+	return runReset(yk, strings.NewReader(answer+"\n"), &bytes.Buffer{})
+}
+
+// publicKeys parses all authorized_keys-formatted SSH public keys from output.
+func publicKeys(output string) []ssh.PublicKey {
+	var keys []ssh.PublicKey
+	s := bufio.NewScanner(strings.NewReader(output))
+	for s.Scan() {
+		if key, _, _, _, err := ssh.ParseAuthorizedKey(s.Bytes()); err == nil {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// closeConn wraps a net.Conn and closes a channel when Close is called.
+type closeConn struct {
+	net.Conn
+	closed chan struct{}
+}
+
+func (c *closeConn) Close() error {
+	close(c.closed)
+	return c.Conn.Close()
+}
+
+// dial opens an in-memory connection to the agent and starts serving it.
+// It returns the client side and a channel closed when the agent closes its
+// side, and registers cleanup to close the client and wait for serveConn.
+func (e *env) dial() (conn net.Conn, closed <-chan struct{}) {
+	client, server := net.Pipe()
+	c := &closeConn{Conn: server, closed: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.agent.serveConn(c)
+	}()
+	e.t.Cleanup(func() {
+		client.Close()
+		<-done
+	})
+	return client, c.closed
+}
+
+// connect returns an SSH agent client on a new connection to the agent.
+func (e *env) connect() agent.ExtendedAgent {
+	conn, _ := e.dial()
+	return agent.NewClient(conn)
+}
+
+// keys lists the keys exposed by the agent (equivalent to "ssh-add -L").
+func (e *env) keys() []*agent.Key {
+	e.t.Helper()
+	keys, err := e.connect().List()
+	if err != nil {
+		e.t.Fatalf("the agent failed to list its keys: %v", err)
+	}
+	return keys
+}
+
+// sign requests a signature from the agent using key and verifies it.
+func (e *env) sign(key ssh.PublicKey) error {
+	e.t.Helper()
+	data := make([]byte, 32)
+	rand.Read(data)
+	sig, err := e.connect().Sign(key, data)
+	if err != nil {
+		return err
+	}
+	if err := key.Verify(data, sig); err != nil {
+		e.t.Errorf("the agent made a signature that doesn't verify: %v", err)
+	}
+	return nil
+}
+
+// login authenticates an SSH client backed solely by the agent against an
+// in-process SSH server that accepts authorized.
+func (e *env) login(authorized ...ssh.PublicKey) error {
+	e.t.Helper()
+	_, hostKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	host, err := ssh.NewSignerFromKey(hostKey)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	server := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			for _, a := range authorized {
+				if bytes.Equal(a.Marshal(), key.Marshal()) {
+					return nil, nil
+				}
+			}
+			return nil, errors.New("the key is not authorized")
+		},
+	}
+	server.AddHostKey(host)
+
+	// SSH handshakes write simultaneously from both sides, which would deadlock
+	// on an unbuffered net.Pipe; use a loopback TCP listener instead.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer l.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		if conn, _, _, err := ssh.NewServerConn(c, server); err == nil {
+			conn.Close()
+		}
+	}()
+	defer func() { <-done }()
+
+	c, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer c.Close()
+	conn, _, _, err := ssh.NewClientConn(c, "test", &ssh.ClientConfig{
+		User:            "test",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeysCallback(e.connect().Signers)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		return err
+	}
+	conn.Close()
+	return nil
+}
