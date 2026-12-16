@@ -86,21 +86,33 @@ func TestListNotSetUp(t *testing.T) {
 // contains a key without a certificate.
 func TestListNoCertificate(t *testing.T) {
 	eachFirmware(t, func(t *testing.T, e *env) {
-		yk, err := openYK(&e.agent.client)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, piv.Key{
-			Algorithm:   piv.AlgorithmEC256,
-			PINPolicy:   piv.PINPolicyOnce,
-			TouchPolicy: piv.TouchPolicyAlways,
-		})
-		yk.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
+		e.otherProgramKey()
 		if keys := e.keys(); len(keys) != 0 {
 			t.Errorf("the agent lists %d keys, want none", len(keys))
+		}
+	})
+}
+
+// TestLogNoKey verifies that List logs -setup guidance for an empty slot 9a,
+// but avoids suggesting -setup when slot 9a holds a key without a certificate.
+func TestLogNoKey(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		e.keys()
+		if logged := e.logged(); !strings.Contains(logged, "-setup") {
+			t.Errorf("the log doesn't point an unconfigured YubiKey to -setup:\n%s", logged)
+		}
+		e.agent.Close()
+
+		e.otherProgramKey()
+		before := len(e.logged())
+		e.keys()
+		logged := e.logged()[before:]
+		if !strings.Contains(logged, "no certificate") {
+			t.Errorf("the log doesn't say that the key has no certificate:\n%s", logged)
+		}
+		// Firmware < 5.3 lacks GET METADATA and cannot distinguish an empty slot.
+		if e.metadata() && strings.Contains(logged, "-setup") {
+			t.Errorf("the log points a YubiKey that has a key to -setup:\n%s", logged)
 		}
 	})
 }

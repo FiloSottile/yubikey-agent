@@ -254,7 +254,14 @@ func (a *Agent) List() ([]*agent.Key, error) {
 
 	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
 	if errors.Is(err, piv.ErrNotFound) {
-		log.Println("The YubiKey has no SSH key, run yubikey-agent -setup to make one.")
+		switch hasKey, known := slotHasKey(a.yk, piv.SlotAuthentication); {
+		case hasKey:
+			log.Println("Slot 9a of the YubiKey has a key with no certificate, so yubikey-agent can't use it.")
+		case known:
+			log.Println("The YubiKey has no SSH key, run yubikey-agent -setup to make one.")
+		default:
+			log.Println("Slot 9a of the YubiKey has no certificate. If it has no key either, run yubikey-agent -setup to make one.")
+		}
 		return nil, nil
 	}
 	if err != nil {
@@ -265,6 +272,19 @@ func (a *Agent) List() ([]*agent.Key, error) {
 		Blob:    pk.Marshal(),
 		Comment: fmt.Sprintf("YubiKey #%d PIV Slot 9a", a.serial),
 	}}, nil
+}
+
+// slotHasKey reports whether slot holds a key (even without a certificate).
+// known is false on firmware < 5.3, which lacks GET METADATA.
+func slotHasKey(yk *piv.YubiKey, slot piv.Slot) (hasKey, known bool) {
+	_, err := yk.KeyInfo(slot)
+	switch {
+	case err == nil:
+		return true, true
+	case errors.Is(err, piv.ErrNotFound):
+		return false, true
+	}
+	return false, false
 }
 
 func getPublicKey(yk *piv.YubiKey, slot piv.Slot) (ssh.PublicKey, error) {

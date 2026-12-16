@@ -9,9 +9,11 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -51,6 +53,7 @@ type env struct {
 	agent *Agent
 
 	mu       sync.Mutex
+	logs     bytes.Buffer
 	pin      string   // PIN configured during setup
 	answers  []string // queued responses for upcoming PIN prompts
 	prompted []int
@@ -67,9 +70,9 @@ const cancel = "\x00cancel"
 // newEnv creates a test harness with a freshly reset, plugged-in fake YubiKey.
 func newEnv(t *testing.T, fw *fakeyk.Firmware) *env {
 	t.Helper()
-	log.SetOutput(t.Output())
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	e := &env{t: t, card: fakeyk.NewTest(t, fw, testSerial)}
+	log.SetOutput(io.MultiWriter(t.Output(), logWriter{e}))
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	e.agent = &Agent{
 		client: piv.Client{Backend: fakeyk.NewBackend(e.card)},
 		prompt: e.prompt,
@@ -84,6 +87,46 @@ func eachFirmware(t *testing.T, f func(t *testing.T, e *env)) {
 	for _, fw := range fakeyk.Firmwares() {
 		t.Run(fw.String(), func(t *testing.T) { f(t, newEnv(t, fw)) })
 	}
+}
+
+type logWriter struct{ e *env }
+
+func (w logWriter) Write(p []byte) (int, error) {
+	w.e.mu.Lock()
+	defer w.e.mu.Unlock()
+	return w.e.logs.Write(p)
+}
+
+func (e *env) logged() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.logs.String()
+}
+
+// metadata reports whether the firmware supports GET METADATA (>= 5.3).
+func (e *env) metadata() bool {
+	v := e.card.Firmware().Version()
+	return v.Major > 5 || v.Major == 5 && v.Minor >= 3
+}
+
+// otherProgramKey generates a key in slot 9a without a certificate, simulating
+// another PIV tool. Requires the default management key and a closed agent.
+func (e *env) otherProgramKey() crypto.PublicKey {
+	e.t.Helper()
+	yk, err := openYK(&e.agent.client)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer yk.Close()
+	pub, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, piv.Key{
+		Algorithm:   piv.AlgorithmEC256,
+		PINPolicy:   piv.PINPolicyOnce,
+		TouchPolicy: piv.TouchPolicyAlways,
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return pub
 }
 
 // prompt implements Agent.prompt for the test harness.
