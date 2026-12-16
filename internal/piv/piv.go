@@ -490,12 +490,13 @@ type version struct {
 	patch byte
 }
 
-// authManagementKey attempts to authenticate against the card with the provided
-// management key. The management key is required to generate new keys or add
-// certificates to slots.
+// AuthenticateManagementKey authenticates with key without modifying card
+// state. Methods that require management key access authenticate automatically;
+// this method lets callers probe whether key is valid (there is no retry limit).
 //
-// Use DefaultManagementKey if the management key hasn't been set.
-func (yk *YubiKey) authManagementKey(key []byte) error {
+// A wrong key returns an error wrapping [ErrSecurityStatus] and clears any
+// previous management key authentication.
+func (yk *YubiKey) AuthenticateManagementKey(key []byte) error {
 	return ykAuthenticate(yk.tx, key, yk.rand)
 }
 
