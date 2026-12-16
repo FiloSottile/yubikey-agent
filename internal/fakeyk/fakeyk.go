@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"filippo.io/yubikey-agent/internal/piv"
 )
@@ -105,9 +106,10 @@ type Firmware struct {
 	// failedSelectDeselects reports whether a failed SELECT clears the
 	// currently selected applet.
 	failedSelectDeselects bool
-	// readsAgePIN reports whether GET DATA or an empty VERIFY invalidates the
-	// immediately-preceding VERIFY required by keys with PINPolicyAlways.
-	readsAgePIN bool
+	// commandsAgePIN reports whether PINPolicyAlways requires VERIFY to be the
+	// immediately preceding command. When false, read-only commands and
+	// PINPolicyNever signatures may intervene.
+	commandsAgePIN bool
 	// maxCommand is the maximum total command payload size across chained
 	// APDUs (leaving 3063 bytes for a data object's value).
 	maxCommand int
@@ -132,7 +134,7 @@ var (
 		defaultManagementAlg:  alg3DES,
 		selectForgets:         true,
 		failedSelectDeselects: true,
-		readsAgePIN:           true,
+		commandsAgePIN:        true,
 		maxCommand:            3072,
 		storage:               51193,
 		fragileObject:         2805,
@@ -206,10 +208,21 @@ type Card struct {
 	fw     *Firmware
 	serial uint32
 
-	mu        sync.Mutex
-	connected bool
-	touches   int
-	crashes   []string
+	mu sync.Mutex
+	// released is broadcast when a transaction ends or a connection closes or
+	// becomes unusable.
+	released *sync.Cond
+	conns    []*conn
+	// transaction is the connection currently holding a transaction, if any.
+	transaction *conn
+	untouched   bool
+	touches     int
+	crashes     []string
+
+	// now is the card's simulated clock, advanced only by Advance.
+	now time.Duration
+	// idleSince is the timestamp when the last open connection closed.
+	idleSince time.Duration
 
 	// attestCert is the device attestation certificate, which survives PIV resets.
 	attestCert []byte
@@ -221,6 +234,7 @@ type Card struct {
 // New returns a Card initialized to factory defaults.
 func New(fw *Firmware, serial uint32) *Card {
 	c := &Card{fw: fw, serial: serial}
+	c.released = sync.NewCond(&c.mu)
 	c.initAttestation()
 	c.resetPIV()
 	return c
@@ -268,15 +282,53 @@ func (c *Card) crash(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrCrashed, what)
 }
 
-// Touches returns the number of operations that required a physical touch.
-// The fake automatically satisfies touch prompts immediately.
+// Touches returns the number of touch prompts satisfied on the card.
 func (c *Card) Touches() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.touches
 }
 
+// SetTouch configures whether future touch-requiring operations are satisfied.
+// By default, touch prompts succeed immediately.
+//
+// When touch is false, touch-requiring operations fail immediately with status
+// 6982 (the same status as a missing PIN), without real hardware's ~15s timeout.
+func (c *Card) SetTouch(touch bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.untouched = !touch
+}
+
+// Advance advances the card's simulated clock by d. The fake never reads the
+// system wall clock.
+//
+// Two behaviors depend on this clock:
+//
+//   - TouchPolicyCached remains valid for 15 seconds.
+//   - Idle power-down (matching macOS PC/SC): when no connections are open,
+//     the card keeps volatile state (selected applet and PIN verification) for
+//     up to 5 seconds and clears it after 8 seconds. Reconnecting between 5
+//     and 8 seconds returns [ErrNotModeled].
+func (c *Card) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now += d
+}
+
+const (
+	idleKeeps = 5 * time.Second
+	idleLoses = 8 * time.Second
+)
+
 // NewBackend returns a [piv.Backend] exposing one reader per card.
+//
+// Connection semantics match macOS PC/SC: exclusive connections prevent any
+// other concurrent connection, while shared connections share the card's
+// session state (selected applet and verified PIN). While one connection holds
+// a transaction, Begin and Transmit on other connections block. Closing with
+// [piv.ResetCard] or [piv.UnpowerCard] clears volatile state and invalidates
+// all other open connections until they close.
 func NewBackend(cards ...*Card) piv.Backend {
 	return &backend{cards: cards}
 }
@@ -307,46 +359,95 @@ func (b *backend) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if c.connected {
-			return nil, errors.New("fakeyk: the card is in use by another connection")
+		for _, other := range c.conns {
+			if mode == piv.Exclusive || other.mode == piv.Exclusive {
+				return nil, errors.New("fakeyk: the card is in use by another connection")
+			}
 		}
-		c.connected = true
-		return &conn{card: c}, nil
+		if len(c.conns) == 0 {
+			switch idle := c.now - c.idleSince; {
+			case idle >= idleLoses:
+				c.session = session{}
+			case idle > idleKeeps:
+				return nil, notModeled("a connection %v after the last one closed", idle)
+			}
+		}
+		cn := &conn{card: c, mode: mode}
+		c.conns = append(c.conns, cn)
+		return cn, nil
 	}
 	return nil, fmt.Errorf("fakeyk: no reader named %q", reader)
 }
 
 type conn struct {
 	card    *Card
+	mode    piv.ShareMode
 	closed  bool
 	crashed error // non-nil once a command on this connection crashes the card
+	reset   bool  // invalidated because another connection reset the card
 }
 
-func (c *conn) Begin() error { return c.check() }
+// usable returns an error if the connection is no longer valid. The caller
+// must hold c.card.mu.
+func (c *conn) usable() error {
+	switch {
+	case c.closed:
+		return errors.New("fakeyk: connection is closed")
+	case c.crashed != nil:
+		return c.crashed
+	case c.reset:
+		return errors.New("fakeyk: the card was reset by another connection")
+	}
+	return nil
+}
 
-func (c *conn) End() error { return c.check() }
+// wait blocks while another connection holds a transaction. The caller must
+// hold c.card.mu.
+func (c *conn) wait() error {
+	for {
+		if err := c.usable(); err != nil {
+			return err
+		}
+		if c.card.transaction == nil || c.card.transaction == c {
+			return nil
+		}
+		c.card.released.Wait()
+	}
+}
 
-func (c *conn) check() error {
+func (c *conn) Begin() error {
 	c.card.mu.Lock()
 	defer c.card.mu.Unlock()
-	if c.closed {
-		return errors.New("fakeyk: connection is closed")
+	if err := c.wait(); err != nil {
+		return err
 	}
-	return c.crashed
+	c.card.transaction = c
+	return nil
+}
+
+func (c *conn) End() error {
+	c.card.mu.Lock()
+	defer c.card.mu.Unlock()
+	if err := c.usable(); err != nil {
+		return err
+	}
+	if c.card.transaction == c {
+		c.card.transaction = nil
+		c.card.released.Broadcast()
+	}
+	return nil
 }
 
 func (c *conn) Transmit(cmd []byte) ([]byte, error) {
 	c.card.mu.Lock()
 	defer c.card.mu.Unlock()
-	if c.closed {
-		return nil, errors.New("fakeyk: connection is closed")
-	}
-	if c.crashed != nil {
-		return nil, c.crashed
+	if err := c.wait(); err != nil {
+		return nil, err
 	}
 	resp, err := c.card.transmit(cmd)
 	if errors.Is(err, ErrCrashed) {
 		c.crashed = err
+		c.card.released.Broadcast()
 	}
 	return resp, err
 }
@@ -358,7 +459,20 @@ func (c *conn) Close(d piv.Disposition) error {
 		return errors.New("fakeyk: connection is closed")
 	}
 	c.closed = true
-	c.card.connected = false
+	c.card.conns = slices.DeleteFunc(c.card.conns, func(other *conn) bool { return other == c })
+	if c.card.transaction == c {
+		c.card.transaction = nil
+	}
+	if d != piv.LeaveCard {
+		c.card.session = session{}
+		for _, other := range c.card.conns {
+			other.reset = true
+		}
+	}
+	if len(c.card.conns) == 0 {
+		c.card.idleSince = c.card.now
+	}
+	c.card.released.Broadcast()
 	return nil
 }
 
@@ -368,6 +482,13 @@ type session struct {
 
 	chain   []byte // accumulated payload of an in-progress chained command
 	pending []byte // remaining response bytes waiting for GET RESPONSE
+
+	// Touch cache state for TouchPolicyCached: touchSlot is the slot that was
+	// touched at touchAt, and touchUsed is the time of the most recent cached
+	// signature.
+	touchCached        bool
+	touchSlot          byte
+	touchAt, touchUsed time.Duration
 
 	pivSession
 }
@@ -379,12 +500,14 @@ const (
 	appletPIV
 	appletOTP
 	appletManagement
+	appletOpenPGP
 )
 
 var (
 	aidPIV        = []byte{0xa0, 0x00, 0x00, 0x03, 0x08}
 	aidOTP        = []byte{0xa0, 0x00, 0x00, 0x05, 0x27, 0x20, 0x01}
 	aidManagement = []byte{0xa0, 0x00, 0x00, 0x05, 0x27, 0x47, 0x11, 0x17}
+	aidOpenPGP    = []byte{0xd2, 0x76, 0x00, 0x01, 0x24, 0x01}
 	// aidNone is an unknown AID used by tests to exercise failed SELECTs.
 	aidNone = []byte{0xa0, 0x00, 0x00, 0x03, 0x09}
 )
@@ -496,9 +619,17 @@ func (c *Card) dispatch(ins, p1, p2 byte, data []byte) ([]byte, uint16, error) {
 		if ins == insReadConfig && p2 == 0x00 && len(data) == 0 && c.fw.prerelease {
 			return c.deviceInfo(p1)
 		}
+		if ins == insVerify || ins == insGetVersion {
+			return nil, swInsNotSupported, nil
+		}
 		return nil, 0, notModeled("management application instruction %#02x", ins)
+	case appletOpenPGP:
+		if ins == insGetVersion {
+			return nil, swInsNotSupported, nil
+		}
+		return nil, 0, notModeled("OpenPGP application instruction %#02x", ins)
 	default:
-		if ins == insVerify || ins == insGenerate {
+		if ins == insVerify || ins == insGenerate || ins == insGetVersion {
 			return nil, swInsNotSupported, nil
 		}
 		return nil, 0, notModeled("instruction %#02x with no application selected", ins)
@@ -529,6 +660,10 @@ func (c *Card) selectApplet(p1, p2 byte, aid []byte) ([]byte, uint16, error) {
 		c.pivSession = pivSession{}
 		v := c.fw.reported()
 		return fmt.Appendf(nil, "Virtual mgr - FW version %d.%d.%d", v[0], v[1], v[2]), swOK, nil
+	case hasPrefix(aid, aidOpenPGP):
+		c.applet = appletOpenPGP
+		c.pivSession = pivSession{}
+		return nil, swOK, nil
 	case hasPrefix(aid, aidOTP), hasPrefix(aid, aidNone):
 		if c.fw.failedSelectDeselects {
 			c.applet = appletNone

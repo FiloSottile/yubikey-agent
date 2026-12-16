@@ -201,12 +201,16 @@ func (c *Card) piv(ins, p1, p2 byte, data []byte) ([]byte, uint16, error) {
 	switch {
 	case ins == insVerify && len(data) == 8 && p1 == 0x00 && sw == swOK:
 		c.pinAge = pinFresh
-	case ins == insAuthenticate && p2 != keyManagement && sw == swOK:
+	case c.fw.commandsAgePIN:
 		c.pinAge = pinStale
-	case ins == insGetData, ins == insVerify && len(data) == 0 && p1 == 0x00:
-		if c.fw.readsAgePIN {
+	case ins == insAuthenticate && p2 != keyManagement:
+		// A successful signature with a PIN-protected key consumes the fresh
+		// VERIFY; a timed-out touch does not.
+		if s := c.slots[p2]; sw == swOK && s != nil && s.pinPolicy != pinPolicyNever {
 			c.pinAge = pinStale
 		}
+	case ins == insGetData, ins == insGetVersion, ins == insGetSerial, ins == insGetMetadata,
+		ins == insVerify && len(data) == 0 && p1 == 0x00:
 	case c.pinAge == pinFresh:
 		c.pinAge = pinUnknown
 	}
@@ -497,6 +501,26 @@ func (c *Card) authenticate(alg, key byte, data []byte) ([]byte, uint16, error) 
 		}
 	}
 
+	// Real hardware requires touch before checking PIN verification, so a
+	// missing PIN still prompts for touch before failing with 6982.
+	if s.touchPolicy != touchPolicyNever {
+		cached, err := c.touchIsCached(key, s)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !cached {
+			if c.untouched {
+				return nil, swSecurityStatus, nil
+			}
+			c.touches++
+			if s.touchPolicy == touchPolicyCached {
+				c.touchCached, c.touchSlot, c.touchAt = true, key, c.now
+			}
+		}
+		if s.touchPolicy == touchPolicyCached {
+			c.touchUsed = c.now
+		}
+	}
 	switch s.pinPolicy {
 	case pinPolicyOnce:
 		if !c.pinVerified {
@@ -510,9 +534,6 @@ func (c *Card) authenticate(alg, key byte, data []byte) ([]byte, uint16, error) 
 			return nil, 0, notModeled("PIN policy \"always\" with this command between VERIFY and the key")
 		}
 	}
-	if s.touchPolicy != touchPolicyNever {
-		c.touches++
-	}
 
 	var sig []byte
 	switch k := s.key.(type) {
@@ -525,6 +546,28 @@ func (c *Card) authenticate(alg, key byte, data []byte) ([]byte, uint16, error) 
 		return nil, 0, err
 	}
 	return encodeTLV(0x7c, encodeTLV(0x82, sig)), swOK, nil
+}
+
+// touchCache is the validity window for TouchPolicyCached.
+const touchCache = 15 * time.Second
+
+// touchIsCached reports whether key can sign using a cached touch. Only a
+// touch for a TouchPolicyCached key populates the cache; TouchPolicyAlways
+// touches do not.
+func (c *Card) touchIsCached(key byte, s *slot) (bool, error) {
+	if s.touchPolicy != touchPolicyCached || !c.touchCached {
+		return false, nil
+	}
+	switch {
+	case c.now-c.touchAt < touchCache:
+		if key != c.touchSlot {
+			return false, notModeled("touch policy \"cached\" less than %v after a touch for another key", touchCache)
+		}
+		return true, nil
+	case c.now-c.touchUsed < touchCache:
+		return false, notModeled("touch policy \"cached\" more than %v after the touch, and less after the last signature", touchCache)
+	}
+	return false, nil
 }
 
 // publicKeyData encodes a public key for GENERATE ASYMMETRIC KEY PAIR and

@@ -45,6 +45,22 @@ type target struct {
 	// touches returns the number of touch prompts satisfied on the card.
 	// It is nil for physical test keys, which cannot be touched automatically.
 	touches func() int
+	// setTouch controls whether touch prompts succeed on fake cards.
+	// Nil for physical test keys, which are never touched during tests.
+	setTouch func(bool)
+	// wait advances the fake card's clock. Nil for physical test keys, where
+	// sleep falls back to time.Sleep.
+	wait func(time.Duration)
+}
+
+// sleep advances time by d (virtually on fake cards, via time.Sleep on real
+// hardware).
+func (tg target) sleep(d time.Duration) {
+	if tg.wait != nil {
+		tg.wait(d)
+		return
+	}
+	time.Sleep(d)
 }
 
 // clientTests is the test suite run against every fake firmware and physical
@@ -62,6 +78,14 @@ var clientTests = []struct {
 	{"Reset", testReset},
 	{"KeepsPIN", testKeepsPIN},
 	{"Ping", testPing},
+	{"PINAlways", testPINAlways},
+	{"Untouched", testUntouched},
+	{"Shared", testShared},
+	{"Transaction", testTransaction},
+	{"CardReset", testCardReset},
+	{"OtherApplication", testOtherApplication},
+	{"TouchCached", testTouchCached},
+	{"Idle", testIdle},
 }
 
 // TestClient runs clientTests against every fake firmware profile.
@@ -85,11 +109,13 @@ func fakeTarget(t *testing.T, fw *fakeyk.Firmware, serial uint32) target {
 		t.Fatal(err)
 	}
 	return target{
-		backend: backend,
-		reader:  readers[0],
-		version: fw.Version(),
-		serial:  serial,
-		touches: card.Touches,
+		backend:  backend,
+		reader:   readers[0],
+		version:  fw.Version(),
+		serial:   serial,
+		touches:  card.Touches,
+		setTouch: card.SetTouch,
+		wait:     card.Advance,
 	}
 }
 
@@ -588,5 +614,361 @@ func testPing(t *testing.T, tg target) {
 	}
 	if err := yk.Ping(); err == nil {
 		t.Error("Ping() worked on a closed connection")
+	}
+}
+
+// signer generates a P-256 key in slot and returns a helper that signs a fixed
+// digest without prompting for or sending a PIN.
+func signer(t *testing.T, yk *piv.YubiKey, slot piv.Slot, pin piv.PINPolicy, touch piv.TouchPolicy) func() error {
+	t.Helper()
+	pub, err := yk.GenerateKey(piv.DefaultManagementKey, slot, piv.Key{
+		Algorithm:   piv.AlgorithmEC256,
+		PINPolicy:   pin,
+		TouchPolicy: touch,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := yk.PrivateKey(slot, pub, piv.KeyAuth{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() error {
+		digest := sha256.Sum256([]byte("hello"))
+		sig, err := priv.(crypto.Signer).Sign(rand.Reader, digest[:], crypto.SHA256)
+		if err != nil {
+			return err
+		}
+		if !ecdsa.VerifyASN1(pub.(*ecdsa.PublicKey), digest[:], sig) {
+			t.Errorf("slot %x: the signature doesn't verify", slot.Key)
+		}
+		return nil
+	}
+}
+
+// testPINAlways verifies which commands may occur between VerifyPIN and a
+// PINPolicyAlways signature.
+//
+// On firmware >= 5.0, read-only commands and PINPolicyNever signatures are
+// allowed in between; on firmware < 5.0, VerifyPIN must immediately precede
+// the signature. On all versions, any PIN-protected signature consumes the
+// fresh PIN verification.
+func testPINAlways(t *testing.T, tg target) {
+	lenient := tg.atLeast(5, 0)
+	yk := tg.open(t)
+	always := signer(t, yk, piv.SlotSignature, piv.PINPolicyAlways, piv.TouchPolicyNever)
+	once := signer(t, yk, piv.SlotKeyManagement, piv.PINPolicyOnce, piv.TouchPolicyNever)
+	never := signer(t, yk, piv.SlotCardAuthentication, piv.PINPolicyNever, piv.TouchPolicyNever)
+	verify := func() {
+		t.Helper()
+		if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	verify()
+	if err := always(); err != nil {
+		t.Errorf("signature right after the PIN: %v", err)
+	}
+	if err := always(); err == nil {
+		t.Error("a second signature worked without the PIN again")
+	}
+	if !verified(t, yk) {
+		t.Error("after a signature with PIN policy always, the PIN is not verified")
+	}
+	if err := once(); err != nil {
+		t.Errorf("signature with PIN policy once, after one with PIN policy always: %v", err)
+	}
+
+	for _, tt := range []struct {
+		name    string
+		between func() error
+		works   bool
+	}{
+		{"Ping", yk.Ping, lenient},
+		{"a read", func() error {
+			if _, err := yk.Certificate(piv.SlotAuthentication); !errors.Is(err, piv.ErrNotFound) {
+				return fmt.Errorf("Certificate() of an empty slot: %v", err)
+			}
+			return nil
+		}, lenient},
+		{"a signature with PIN policy never", never, lenient},
+		{"a signature with PIN policy once", once, false},
+	} {
+		verify()
+		if err := tt.between(); err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		if err := always(); (err == nil) != tt.works {
+			t.Errorf("signature with %s between the PIN and it: %v, want success: %v", tt.name, err, tt.works)
+		}
+	}
+}
+
+// testUntouched verifies that an untouched signing operation fails (after
+// hardware's touch timeout) without clearing PIN verification.
+func testUntouched(t *testing.T, tg target) {
+	yk := tg.open(t)
+	touched := signer(t, yk, piv.SlotAuthentication, piv.PINPolicyOnce, piv.TouchPolicyAlways)
+	plain := signer(t, yk, piv.SlotKeyManagement, piv.PINPolicyOnce, piv.TouchPolicyNever)
+
+	// On fake cards, also verify that touch is requested before the PIN check.
+	if tg.touches != nil {
+		if err := touched(); err == nil {
+			t.Error("signature without the PIN worked")
+		}
+		if got := tg.touches(); got != 1 {
+			t.Errorf("a signature without the PIN took %d touches, want 1", got)
+		}
+	}
+
+	if tg.setTouch != nil {
+		tg.setTouch(false)
+	}
+	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	if err := touched(); err == nil {
+		t.Error("signature worked without a touch")
+	}
+	if !verified(t, yk) {
+		t.Error("after a touch that didn't come, the PIN is not verified")
+	}
+	if err := plain(); err != nil {
+		t.Errorf("signature with a key that needs no touch: %v", err)
+	}
+}
+
+// sharedConn wraps a shared piv.Conn with no-op Begin/End so piv.Client does
+// not hold an exclusive transaction, allowing tests to manage transactions
+// directly on the underlying Conn.
+type sharedConn struct{ piv.Conn }
+
+func (c *sharedConn) Begin() error { return nil }
+func (c *sharedConn) End() error   { return nil }
+
+type sharedBackend struct {
+	piv.Backend
+	conn *sharedConn
+}
+
+func (b *sharedBackend) Connect(reader string, _ piv.ShareMode) (piv.Conn, error) {
+	c, err := b.Backend.Connect(reader, piv.Shared)
+	if err != nil {
+		return nil, err
+	}
+	b.conn = &sharedConn{c}
+	return b.conn, nil
+}
+
+// shared opens a YubiKey on a shared connection without holding a transaction,
+// returning both the client and the underlying Conn.
+func (tg target) shared(t *testing.T) (*piv.YubiKey, piv.Conn) {
+	t.Helper()
+	b := &sharedBackend{Backend: tg.backend}
+	yk, err := (&piv.Client{Backend: b}).Open(tg.reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { yk.Close() })
+	return yk, b.conn.Conn
+}
+
+// sharedPair opens two shared clients on the same card with the serial number
+// read and the PIN verified on the first.
+func (tg target) sharedPair(t *testing.T) (yk1 *piv.YubiKey, c1 piv.Conn, yk2 *piv.YubiKey, c2 piv.Conn) {
+	t.Helper()
+	yk1, c1 = tg.shared(t)
+	if serial, err := yk1.Serial(); err != nil || serial != tg.serial {
+		t.Fatalf("Serial() = %d, %v, want %d", serial, err, tg.serial)
+	}
+	yk2, c2 = tg.shared(t)
+	if err := yk1.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	return yk1, c1, yk2, c2
+}
+
+// testShared verifies share-mode exclusivity rules and that shared connections
+// observe the same card-wide PIN verification state.
+func testShared(t *testing.T, tg target) {
+	yk1, _, yk2, _ := tg.sharedPair(t)
+	if c, err := tg.backend.Connect(tg.reader, piv.Exclusive); err == nil {
+		c.Close(piv.LeaveCard)
+		t.Error("an exclusive connection opened next to shared ones")
+	}
+	if !verified(t, yk2) {
+		t.Error("the PIN that one connection verified is not verified on another")
+	}
+	if err := yk2.Ping(); err != nil {
+		t.Errorf("Ping() on the second connection: %v", err)
+	}
+	if !verified(t, yk1) {
+		t.Error("after a command on another connection, the PIN is not verified")
+	}
+	yk1.Close()
+	yk2.Close()
+
+	tg.connect(t)
+	for _, mode := range []piv.ShareMode{piv.Shared, piv.Exclusive} {
+		if c, err := tg.backend.Connect(tg.reader, mode); err == nil {
+			c.Close(piv.LeaveCard)
+			t.Errorf("a connection (mode %d) opened next to an exclusive one", mode)
+		}
+	}
+}
+
+// testTransaction verifies that an active transaction on one connection blocks
+// commands and Begin calls on other connections until End is called.
+func testTransaction(t *testing.T, tg target) {
+	yk1, c1, yk2, c2 := tg.sharedPair(t)
+
+	// waits runs f while c1 holds a transaction and asserts that f blocks until
+	// c1.End returns.
+	waits := func(what string, f func() error) {
+		t.Helper()
+		if err := c1.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- f() }()
+		select {
+		case err := <-done:
+			t.Errorf("%s went through during the transaction of another connection: %v", what, err)
+		case <-time.After(200 * time.Millisecond):
+		}
+		if err := yk1.Ping(); err != nil {
+			t.Errorf("Ping() in the transaction: %v", err)
+		}
+		if err := c1.End(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("%s after the transaction: %v", what, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s is still waiting after the transaction ended", what)
+		}
+	}
+	waits("a command", yk2.Ping)
+	waits("a transaction", c2.Begin)
+	if err := c2.End(); err != nil {
+		t.Fatal(err)
+	}
+	if !verified(t, yk1) {
+		t.Error("after the transactions, the PIN is not verified")
+	}
+}
+
+// testCardReset verifies that closing a connection with ResetCard or
+// UnpowerCard clears PIN verification and invalidates other open connections.
+func testCardReset(t *testing.T, tg target) {
+	yk1, _, _, c2 := tg.sharedPair(t)
+	if err := c2.Close(piv.ResetCard); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk1.Ping(); err == nil {
+		t.Error("a connection still works after another one reset the card")
+	}
+	yk1.Close()
+	yk := tg.connect(t)
+	if verified(t, yk) {
+		t.Error("the PIN is verified after a reset")
+	}
+	yk.Close()
+
+	for _, d := range []piv.Disposition{piv.ResetCard, piv.UnpowerCard} {
+		yk, c := tg.shared(t)
+		if serial, err := yk.Serial(); err != nil || serial != tg.serial {
+			t.Fatalf("Serial() = %d, %v, want %d", serial, err, tg.serial)
+		}
+		if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Close(d); err != nil {
+			t.Fatal(err)
+		}
+		yk = tg.connect(t)
+		if verified(t, yk) {
+			t.Errorf("the PIN is verified after a connection closed with disposition %d", d)
+		}
+		yk.Close()
+	}
+}
+
+// testOtherApplication verifies that selecting a non-PIV applet (OpenPGP) on
+// one connection deselects PIV and clears PIN verification across all
+// connections.
+func testOtherApplication(t *testing.T, tg target) {
+	yk1, _, yk2, c2 := tg.sharedPair(t)
+	selectOpenPGP := []byte{0x00, 0xa4, 0x04, 0x00, 0x06, 0xd2, 0x76, 0x00, 0x01, 0x24, 0x01}
+	if resp, err := c2.Transmit(selectOpenPGP); err != nil || !bytes.Equal(resp, []byte{0x90, 0x00}) {
+		t.Fatalf("selecting the OpenPGP application: %x, %v", resp, err)
+	}
+	if err := yk1.Ping(); err == nil {
+		t.Error("Ping() worked with another application selected")
+	}
+	yk1.Close()
+	yk2.Close()
+	yk := tg.connect(t)
+	if verified(t, yk) {
+		t.Error("the PIN is verified after another application was selected")
+	}
+}
+
+// testTouchCached verifies that TouchPolicyCached caches a touch across
+// repeated signatures until expiry, ignores touches from TouchPolicyAlways
+// keys, and preserves PIN verification after the cache expires.
+func testTouchCached(t *testing.T, tg target) {
+	if tg.touches == nil {
+		t.Skip("nobody touches a physical test key")
+	}
+	yk := tg.open(t)
+	cached := signer(t, yk, piv.SlotAuthentication, piv.PINPolicyOnce, piv.TouchPolicyCached)
+	always := signer(t, yk, piv.SlotKeyManagement, piv.PINPolicyOnce, piv.TouchPolicyAlways)
+	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	touches := 0
+	sign := func(what string, f func() error, touch bool) {
+		t.Helper()
+		if err := f(); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if touch {
+			touches++
+		}
+		if got := tg.touches(); got != touches {
+			t.Errorf("%s: the YubiKey was touched %d times so far, want %d", what, got, touches)
+		}
+	}
+	sign("first signature", cached, true)
+	sign("signature right after a touch", cached, false)
+	sign("another signature right after a touch", cached, false)
+	tg.sleep(40 * time.Second)
+	if !verified(t, yk) {
+		t.Error("after the touch ran out, the PIN is not verified")
+	}
+	sign("signature with the always policy", always, true)
+	sign("signature after a touch for another key", cached, true)
+	tg.sleep(40 * time.Second)
+	sign("signature after the touch ran out", cached, true)
+}
+
+// testIdle verifies that PIN verification persists while any connection stays
+// open, and is lost after the card powers down following the last Close.
+func testIdle(t *testing.T, tg target) {
+	yk1, _, yk2, _ := tg.sharedPair(t)
+	yk1.Close()
+	tg.sleep(10 * time.Second)
+	if !verified(t, yk2) {
+		t.Error("the PIN is not verified 10 s later, with a connection open all along")
+	}
+	yk2.Close()
+	tg.sleep(10 * time.Second)
+	if verified(t, tg.connect(t)) {
+		t.Error("the PIN is verified 10 s after the last connection closed")
 	}
 }
