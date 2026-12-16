@@ -216,6 +216,7 @@ type Card struct {
 	// transaction is the connection currently holding a transaction, if any.
 	transaction *conn
 	untouched   bool
+	unplugged   bool
 	touches     int
 	crashes     []string
 
@@ -321,6 +322,36 @@ const (
 	idleLoses = 8 * time.Second
 )
 
+// Unplug simulates physically removing the card: its reader disappears,
+// volatile state (selected applet and PIN verification) is cleared, and all
+// existing connections fail permanently.
+//
+// Exact post-removal error behavior is synthetic rather than hardware-verified,
+// since hardware tests do not physically unplug test keys.
+func (c *Card) Unplug() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unplugged = true
+	c.session = session{}
+	for _, cn := range c.conns {
+		cn.removed = true
+	}
+	c.conns = nil
+	c.transaction = nil
+	c.released.Broadcast()
+}
+
+// Plug simulates reinserting the card after [Card.Unplug]. Previously opened
+// connections remain invalid.
+func (c *Card) Plug() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unplugged = false
+	// Session state is already cleared; mark idle past idleLoses so the next
+	// connection does not hit the 5–8s unmodeled idle window.
+	c.idleSince = c.now - idleLoses
+}
+
 // NewBackend returns a [piv.Backend] exposing one reader per card.
 //
 // Connection semantics match macOS PC/SC: exclusive connections prevent any
@@ -346,8 +377,13 @@ func (b *backend) readerName(i int) string {
 
 func (b *backend) Readers() ([]string, error) {
 	var names []string
-	for i := range b.cards {
-		names = append(names, b.readerName(i))
+	for i, c := range b.cards {
+		c.mu.Lock()
+		unplugged := c.unplugged
+		c.mu.Unlock()
+		if !unplugged {
+			names = append(names, b.readerName(i))
+		}
 	}
 	return names, nil
 }
@@ -359,6 +395,9 @@ func (b *backend) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		if c.unplugged {
+			break
+		}
 		for _, other := range c.conns {
 			if mode == piv.Exclusive || other.mode == piv.Exclusive {
 				return nil, errors.New("fakeyk: the card is in use by another connection")
@@ -385,6 +424,7 @@ type conn struct {
 	closed  bool
 	crashed error // non-nil once a command on this connection crashes the card
 	reset   bool  // invalidated because another connection reset the card
+	removed bool  // invalidated because the card was unplugged
 }
 
 // usable returns an error if the connection is no longer valid. The caller
@@ -397,6 +437,8 @@ func (c *conn) usable() error {
 		return c.crashed
 	case c.reset:
 		return errors.New("fakeyk: the card was reset by another connection")
+	case c.removed:
+		return errors.New("fakeyk: the card was removed")
 	}
 	return nil
 }
@@ -459,6 +501,9 @@ func (c *conn) Close(d piv.Disposition) error {
 		return errors.New("fakeyk: connection is closed")
 	}
 	c.closed = true
+	if c.removed {
+		return nil
+	}
 	c.card.conns = slices.DeleteFunc(c.card.conns, func(other *conn) bool { return other == c })
 	if c.card.transaction == c {
 		c.card.transaction = nil

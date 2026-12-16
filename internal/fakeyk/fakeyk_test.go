@@ -237,3 +237,59 @@ func (r *recordTB) Cleanup(f func()) { r.cleanups = append(r.cleanups, f) }
 func (r *recordTB) Errorf(format string, args ...any) {
 	r.errors = append(r.errors, fmt.Sprintf(format, args...))
 }
+
+// TestUnplug verifies that unplugging hides the reader, invalidates open
+// connections, and clears PIN verification upon reinsertion.
+func TestUnplug(t *testing.T) {
+	for _, fw := range Firmwares() {
+		card := New(fw, 1)
+		client := piv.Client{Backend: NewBackend(card)}
+		open := func() *piv.YubiKey {
+			t.Helper()
+			readers, err := client.Cards()
+			if err != nil || len(readers) != 1 {
+				t.Fatalf("firmware %v: Cards() = %v, %v, want one reader", fw, readers, err)
+			}
+			yk, err := client.Open(readers[0])
+			if err != nil {
+				t.Fatalf("firmware %v: %v", fw, err)
+			}
+			return yk
+		}
+		verified := func(yk *piv.YubiKey) bool {
+			t.Helper()
+			// Retries fails while the PIN is verified.
+			_, err := yk.Retries()
+			return err != nil
+		}
+
+		yk := open()
+		if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+			t.Fatal(err)
+		}
+		if !verified(yk) {
+			t.Fatalf("firmware %v: the PIN is not verified after VerifyPIN", fw)
+		}
+		card.Unplug()
+		if err := yk.Ping(); err == nil {
+			t.Errorf("firmware %v: a connection to an unplugged card works", fw)
+		}
+		if readers, err := client.Cards(); err != nil || len(readers) != 0 {
+			t.Errorf("firmware %v: Cards() = %v, %v with the card unplugged", fw, readers, err)
+		}
+		card.Plug()
+		if err := yk.Ping(); err == nil {
+			t.Errorf("firmware %v: a connection from before the card was unplugged works", fw)
+		}
+		// The stale connection must not block new connections after reinsertion.
+		yk2 := open()
+		if verified(yk2) {
+			t.Errorf("firmware %v: the PIN is verified after the card was unplugged", fw)
+		}
+		yk.Close()
+		if err := yk2.Ping(); err != nil {
+			t.Errorf("firmware %v: closing the old connection broke the new one: %v", fw, err)
+		}
+		yk2.Close()
+	}
+}
