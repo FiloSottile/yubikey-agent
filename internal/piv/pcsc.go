@@ -50,6 +50,11 @@ func (v AuthErr) Error() string {
 // ErrNotFound is returned when the requested object on the smart card is not found.
 var ErrNotFound = errors.New("data object or application not found")
 
+// ErrSecurityStatus is returned for APDU status 6982 (security status not
+// satisfied). On a private key operation, this indicates either a missing PIN
+// or a timed-out touch prompt.
+var ErrSecurityStatus = errors.New("security status not satisfied")
+
 // apduErr is an error interacting with the PIV application on the smart card.
 // This error may wrap more accessible errors, like ErrNotFound or an instance
 // of AuthErr, so callers are encouraged to use errors.Is and errors.As for
@@ -75,8 +80,6 @@ func (a *apduErr) Error() string {
 	// 0x63Cn is "verification failed" with retry, represented as AuthErr{n}
 	case 0x6882:
 		msg = "secure messaging not supported"
-	case 0x6982:
-		msg = "security status not satisfied"
 	case 0x6983:
 		// This will also be AuthErr{0} but we override the message here
 		// so that it's clear that the reason is a block rather than a simple
@@ -113,6 +116,8 @@ func (a *apduErr) Unwrap() error {
 		return ErrNotFound
 	case st == 0x6a88:
 		return ErrNotFound
+	case st == 0x6982:
+		return ErrSecurityStatus
 	case st == 0x6300:
 		return AuthErr{0}
 	case st == 0x6983:

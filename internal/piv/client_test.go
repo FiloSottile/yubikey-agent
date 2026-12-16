@@ -87,6 +87,8 @@ var clientTests = []struct {
 	{"TouchCached", testTouchCached},
 	{"Idle", testIdle},
 	{"CloseWith", testCloseWith},
+	{"OpenShared", testOpenShared},
+	{"PINStatus", testPINStatus},
 }
 
 // TestClient runs clientTests against every fake firmware profile.
@@ -1013,5 +1015,137 @@ func testCloseWith(t *testing.T, tg target) {
 	}
 	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
 		t.Errorf("VerifyPIN after a close with a reset: %v", err)
+	}
+}
+
+func (tg target) openShared(t *testing.T) *piv.YubiKey {
+	t.Helper()
+	yk, err := (&piv.Client{Backend: tg.backend}).OpenShared(tg.reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { yk.Close() })
+	return yk
+}
+
+// testOpenShared verifies shared connections, transaction blocking, shared PIN
+// state, and CloseWith(ResetCard) without an active transaction.
+func testOpenShared(t *testing.T, tg target) {
+	yk1, yk2 := tg.openShared(t), tg.openShared(t)
+	if c, err := tg.backend.Connect(tg.reader, piv.Exclusive); err == nil {
+		c.Close(piv.LeaveCard)
+		t.Error("an exclusive connection opened next to shared clients")
+	}
+
+	if err := yk1.End(); err == nil {
+		t.Error("End() worked without a transaction")
+	}
+	if err := yk1.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk1.Begin(); err == nil {
+		t.Error("Begin() worked twice")
+	}
+	if serial, err := yk1.Serial(); err != nil || serial != tg.serial {
+		t.Fatalf("Serial() = %d, %v, want %d", serial, err, tg.serial)
+	}
+	if err := yk1.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+
+	// yk2 should block until yk1.End, then observe the verified PIN.
+	status := make(chan piv.PINStatus, 1)
+	go func() {
+		st, err := yk2.PINStatus()
+		if err != nil {
+			t.Errorf("PINStatus() on the other client: %v", err)
+		}
+		status <- st
+	}()
+	select {
+	case <-status:
+		t.Error("the other client didn't wait for the transaction to end")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := yk1.End(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case st := <-status:
+		if !st.Verified {
+			t.Error("the PIN that one client verified is not verified for the other")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the other client is still waiting after the transaction ended")
+	}
+
+	if err := yk1.CloseWith(piv.ResetCard); err != nil {
+		t.Errorf("CloseWith(ResetCard) with no transaction: %v", err)
+	}
+	if err := yk2.Begin(); err == nil {
+		t.Error("a client started a transaction after another one reset the card")
+	}
+	yk2.Close()
+	yk3 := tg.openShared(t)
+	if st, err := yk3.PINStatus(); err != nil || st.Verified {
+		t.Errorf("after a reset, PINStatus() = %+v, %v, want not verified", st, err)
+	}
+}
+
+// testPINStatus verifies PINStatus transitions, ErrSecurityStatus on
+// unauthenticated signing, and ErrNotSelected after another applet is selected.
+func testPINStatus(t *testing.T, tg target) {
+	yk := tg.openShared(t)
+	if err := yk.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if serial, err := yk.Serial(); err != nil || serial != tg.serial {
+		t.Fatalf("Serial() = %d, %v, want %d", serial, err, tg.serial)
+	}
+	sign := signer(t, yk, piv.SlotAuthentication, piv.PINPolicyOnce, piv.TouchPolicyNever)
+	want := func(what string, want piv.PINStatus) {
+		t.Helper()
+		if got, err := yk.PINStatus(); err != nil || got != want {
+			t.Errorf("%s, PINStatus() = %+v, %v, want %+v", what, got, err, want)
+		}
+	}
+
+	want("at first", piv.PINStatus{Retries: 3})
+	if err := sign(); !errors.Is(err, piv.ErrSecurityStatus) {
+		t.Errorf("signature without the PIN: %v, want ErrSecurityStatus", err)
+	}
+	if err := yk.VerifyPIN("654321"); err == nil {
+		t.Fatal("VerifyPIN worked with a wrong PIN")
+	}
+	want("after a wrong PIN", piv.PINStatus{Retries: 2})
+	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	want("after the PIN", piv.PINStatus{Verified: true})
+	if err := sign(); err != nil {
+		t.Errorf("signature with the PIN: %v", err)
+	}
+	if err := yk.End(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deselect PIV from a second connection.
+	_, c := tg.shared(t)
+	selectOpenPGP := []byte{0x00, 0xa4, 0x04, 0x00, 0x06, 0xd2, 0x76, 0x00, 0x01, 0x24, 0x01}
+	if resp, err := c.Transmit(selectOpenPGP); err != nil || !bytes.Equal(resp, []byte{0x90, 0x00}) {
+		t.Fatalf("selecting the OpenPGP application: %x, %v", resp, err)
+	}
+	if err := yk.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := yk.PINStatus(); !errors.Is(err, piv.ErrNotSelected) {
+		t.Errorf("with another application selected, PINStatus() = %+v, %v, want ErrNotSelected", st, err)
+	}
+	if err := yk.Select(); err != nil {
+		t.Fatal(err)
+	}
+	want("after selecting PIV again", piv.PINStatus{Retries: 3})
+	if err := yk.End(); err != nil {
+		t.Fatal(err)
 	}
 }

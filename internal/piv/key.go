@@ -728,7 +728,10 @@ func (k KeyAuth) do(yk *YubiKey, pp PINPolicy, f func(tx *scTx) ([]byte, error))
 	return f(yk.tx)
 }
 
-func pinPolicy(yk *YubiKey, slot Slot) (PINPolicy, error) {
+// PINPolicy returns the PIN policy for the key in slot. On firmware >= 5.3.0
+// this reads slot metadata; on older firmware it falls back to attestation
+// (which only works for on-card generated keys).
+func (yk *YubiKey) PINPolicy(slot Slot) (PINPolicy, error) {
 	// Read the PIN policy from slot metadata (>= 5.3.0), falling back to the
 	// key's attestation certificate on older firmware that lacks GET METADATA.
 	info, err := yk.KeyInfo(slot)
@@ -776,7 +779,7 @@ func (yk *YubiKey) PrivateKey(slot Slot, public crypto.PublicKey, auth KeyAuth) 
 	} else if auth.PIN != "" || auth.PINPrompt != nil {
 		// Attempt to determine the key's PIN policy. This helps inform the
 		// strategy for when to prompt for a PIN.
-		policy, err := pinPolicy(yk, slot)
+		policy, err := yk.PINPolicy(slot)
 		if err != nil {
 			return nil, err
 		}

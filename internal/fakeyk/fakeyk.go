@@ -675,6 +675,11 @@ func (c *Card) dispatch(ins, p1, p2 byte, data []byte) ([]byte, uint16, error) {
 		if ins == insGetVersion {
 			return nil, swInsNotSupported, nil
 		}
+		// OpenPGP uses different VERIFY key references than PIV, so PIV's empty
+		// VERIFY (P2=0x80) returns 6B00 (wrong P1/P2).
+		if ins == insVerify && p1 == 0x00 && p2 == 0x80 && len(data) == 0 {
+			return nil, 0x6b00, nil
+		}
 		return nil, 0, notModeled("OpenPGP application instruction %#02x", ins)
 	default:
 		if ins == insVerify || ins == insGenerate || ins == insGetVersion {

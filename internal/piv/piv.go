@@ -101,13 +101,18 @@ const (
 	insGetMetadata   = 0xf7
 )
 
-// YubiKey is an exclusive open connection to a YubiKey smart card. While open,
-// no other process can query the given card.
+// YubiKey is an open connection to a YubiKey smart card.
 //
-// To release the connection, call the Close method.
+// Connections from [Client.Open] are exclusive and hold a transaction until
+// Close. Connections from [Client.OpenShared] allow other processes to access
+// the card between transactions started with [YubiKey.Begin].
+//
+// Call Close or CloseWith when done to release the connection.
 type YubiKey struct {
 	conn Conn
 	tx   *scTx
+
+	held bool // whether a transaction is currently active
 
 	rand io.Reader
 
@@ -131,11 +136,51 @@ func (yk *YubiKey) Close() error {
 func (yk *YubiKey) CloseWith(d Disposition) error {
 	// End the transaction first because macOS PC/SC ignores Close dispositions
 	// while a transaction is still active.
-	endErr := yk.conn.End()
+	var endErr error
+	if yk.held {
+		endErr = yk.conn.End()
+		yk.held = false
+	}
 	if err := yk.conn.Close(d); err != nil {
 		return err
 	}
 	return endErr
+}
+
+// Begin starts a transaction on a shared connection from [Client.OpenShared].
+// Until [YubiKey.End] is called, other connections block, preventing card state
+// (selected applet and PIN verification) from changing mid-operation.
+func (yk *YubiKey) Begin() error {
+	if yk.held {
+		return errors.New("piv: the connection already holds a transaction")
+	}
+	if err := yk.conn.Begin(); err != nil {
+		return fmt.Errorf("beginning smart card transaction: %w", err)
+	}
+	yk.held = true
+	return nil
+}
+
+// End ends the transaction started by [YubiKey.Begin].
+func (yk *YubiKey) End() error {
+	if !yk.held {
+		return errors.New("piv: the connection holds no transaction")
+	}
+	yk.held = false
+	if err := yk.conn.End(); err != nil {
+		return fmt.Errorf("ending smart card transaction: %w", err)
+	}
+	return nil
+}
+
+// Select selects the PIV applet. Call this only when another connection has
+// switched applets (see [ErrNotSelected]), because on firmware < 5.0.0
+// re-selecting PIV clears PIN and management key authentication.
+func (yk *YubiKey) Select() error {
+	if err := ykSelectApplication(yk.tx, aidPIV[:]); err != nil {
+		return fmt.Errorf("selecting piv applet: %w", err)
+	}
+	return nil
 }
 
 // Open connects to a YubiKey smart card.
@@ -168,9 +213,29 @@ func (c *Client) Cards() ([]string, error) {
 	return c.backend().Readers()
 }
 
-// Open connects to the YubiKey in the named reader.
+// Open opens an exclusive connection to the YubiKey in the named reader and
+// holds a transaction until Close.
 func (c *Client) Open(card string) (*YubiKey, error) {
-	conn, err := c.backend().Connect(card, Exclusive)
+	return c.open(card, Exclusive)
+}
+
+// OpenShared opens a shared connection to the YubiKey in the named reader,
+// selects the PIV applet, and releases the initial transaction. Callers should
+// bracket command sequences with [YubiKey.Begin] and [YubiKey.End].
+func (c *Client) OpenShared(card string) (*YubiKey, error) {
+	yk, err := c.open(card, Shared)
+	if err != nil {
+		return nil, err
+	}
+	if err := yk.End(); err != nil {
+		yk.Close()
+		return nil, err
+	}
+	return yk, nil
+}
+
+func (c *Client) open(card string, mode ShareMode) (*YubiKey, error) {
+	conn, err := c.backend().Connect(card, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +249,7 @@ func (c *Client) Open(card string) (*YubiKey, error) {
 		return nil, fmt.Errorf("selecting piv applet: %w", err)
 	}
 
-	yk := &YubiKey{conn: conn, tx: tx}
+	yk := &YubiKey{conn: conn, tx: tx, held: true}
 	v, err := ykVersion(yk.tx)
 	if err != nil {
 		yk.Close()
@@ -310,6 +375,39 @@ func ykLoginNeeded(tx *scTx) bool {
 	cmd := apdu{instruction: insVerify, param2: 0x80}
 	_, err := tx.Transmit(cmd)
 	return err != nil
+}
+
+// PINStatus describes the card's current PIN verification state.
+type PINStatus struct {
+	// Verified reports whether the PIN is currently verified. Note that keys
+	// with [PINPolicyAlways] still require a fresh VerifyPIN before each use.
+	Verified bool
+	// Retries is the remaining PIN retry count when Verified is false (0 if
+	// blocked).
+	Retries int
+}
+
+// ErrNotSelected is returned by [YubiKey.PINStatus] when another connection
+// has selected a non-PIV applet.
+var ErrNotSelected = errors.New("the PIV application is not selected")
+
+// PINStatus queries PIN verification state without modifying card state.
+// If the error wraps [ErrNotSelected], call [YubiKey.Select] and retry.
+func (yk *YubiKey) PINStatus() (PINStatus, error) {
+	_, err := yk.tx.Transmit(apdu{instruction: insVerify, param2: 0x80})
+	if err == nil {
+		return PINStatus{Verified: true}, nil
+	}
+	var auth AuthErr
+	if errors.As(err, &auth) {
+		return PINStatus{Retries: auth.Retries}, nil
+	}
+	// Non-PIV applets reject PIV's empty VERIFY with 6D00, 6B00, or 6982.
+	var status *apduErr
+	if errors.As(err, &status) {
+		return PINStatus{}, fmt.Errorf("%w: %w", ErrNotSelected, err)
+	}
+	return PINStatus{}, err
 }
 
 // Retries returns the number of attempts remaining to enter the correct PIN.
