@@ -73,7 +73,6 @@ const (
 	// non-standard; implemented by YubiKey 5.7.x. Previous versions supported
 	// Ed25519 on SoloKeys with the value 0x22
 	algEd25519 = 0xE0
-	algX25519  = 0xE1
 
 	// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-78-4.pdf#page=16
 	keyAuthentication     = 0x9a
@@ -81,7 +80,6 @@ const (
 	keySignature          = 0x9c
 	keyKeyManagement      = 0x9d
 	keyCardAuthentication = 0x9e
-	keyAttestation        = 0xf9
 
 	insVerify             = 0x20
 	insChangeReference    = 0x24
@@ -95,7 +93,6 @@ const (
 
 	// https://github.com/Yubico/yubico-piv-tool/blob/yubico-piv-tool-1.7.0/lib/ykpiv.h#L656
 	insSetMGMKey     = 0xff
-	insImportKey     = 0xfe
 	insGetVersion    = 0xfd
 	insReset         = 0xfb
 	insSetPINRetries = 0xfa

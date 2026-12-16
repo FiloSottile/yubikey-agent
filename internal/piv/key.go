@@ -23,14 +23,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/asn1"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"strconv"
-	"strings"
 
 	"golang.org/x/crypto/cryptobyte"
 )
@@ -38,9 +36,6 @@ import (
 // errMismatchingAlgorithms is returned when a cryptographic operation
 // is given keys using different algorithms.
 var errMismatchingAlgorithms = errors.New("mismatching key algorithms")
-
-// errUnsupportedKeySize is returned when a key has an unsupported size
-var errUnsupportedKeySize = errors.New("unsupported key size")
 
 // errTagNotFound is returned by findTLVTag() when the given tag is not found.
 var errTagNotFound = fmt.Errorf("tag not found")
@@ -70,187 +65,17 @@ type Slot struct {
 	Object uint32
 }
 
-var (
-	extIDFirmwareVersion = asn1.ObjectIdentifier([]int{1, 3, 6, 1, 4, 1, 41482, 3, 3})
-	extIDSerialNumber    = asn1.ObjectIdentifier([]int{1, 3, 6, 1, 4, 1, 41482, 3, 7})
-	extIDKeyPolicy       = asn1.ObjectIdentifier([]int{1, 3, 6, 1, 4, 1, 41482, 3, 8})
-	extIDFormFactor      = asn1.ObjectIdentifier([]int{1, 3, 6, 1, 4, 1, 41482, 3, 9})
-)
+// extIDKeyPolicy is the attestation certificate extension OID carrying a key's
+// PIN and touch policies.
+//
+// https://developers.yubico.com/PIV/Introduction/PIV_attestation.html
+var extIDKeyPolicy = asn1.ObjectIdentifier([]int{1, 3, 6, 1, 4, 1, 41482, 3, 8})
 
 // Version encodes a major, minor, and patch version.
 type Version struct {
 	Major int
 	Minor int
 	Patch int
-}
-
-// Formfactor enumerates the physical set of forms a key can take. USB-A vs.
-// USB-C and Keychain vs. Nano (and FIPS variants for these).
-type Formfactor int
-
-// The mapping between known Formfactor values and their descriptions.
-var formFactorStrings = map[Formfactor]string{
-	FormfactorUSBAKeychain:          "USB-A Keychain",
-	FormfactorUSBANano:              "USB-A Nano",
-	FormfactorUSBCKeychain:          "USB-C Keychain",
-	FormfactorUSBCNano:              "USB-C Nano",
-	FormfactorUSBCLightningKeychain: "USB-C/Lightning Keychain",
-
-	FormfactorUSBAKeychainFIPS:          "USB-A Keychain FIPS",
-	FormfactorUSBANanoFIPS:              "USB-A Nano FIPS",
-	FormfactorUSBCKeychainFIPS:          "USB-C Keychain FIPS",
-	FormfactorUSBCNanoFIPS:              "USB-C Nano FIPS",
-	FormfactorUSBCLightningKeychainFIPS: "USB-C/Lightning Keychain FIPS",
-}
-
-// String returns the human-readable description for the given form-factor
-// value, or a fallback value for any other, unknown form-factor.
-func (f Formfactor) String() string {
-	if s, ok := formFactorStrings[f]; ok {
-		return s
-	}
-	return fmt.Sprintf("unknown(0x%02x)", int(f))
-}
-
-// Formfactors recognized by this package. See the reference for more information:
-// https://developers.yubico.com/yubikey-manager/Config_Reference.html#_form_factor
-const (
-	FormfactorUSBAKeychain          = 0x1
-	FormfactorUSBANano              = 0x2
-	FormfactorUSBCKeychain          = 0x3
-	FormfactorUSBCNano              = 0x4
-	FormfactorUSBCLightningKeychain = 0x5
-
-	FormfactorUSBAKeychainFIPS          = 0x81
-	FormfactorUSBANanoFIPS              = 0x82
-	FormfactorUSBCKeychainFIPS          = 0x83
-	FormfactorUSBCNanoFIPS              = 0x84
-	FormfactorUSBCLightningKeychainFIPS = 0x85
-)
-
-// Prefix in the x509 Subject Common Name for YubiKey attestations
-// https://developers.yubico.com/PIV/Introduction/PIV_attestation.html
-const yubikeySubjectCNPrefix = "YubiKey PIV Attestation "
-
-// Attestation returns additional information about a key attested to be generated
-// on a card. See https://developers.yubico.com/PIV/Introduction/PIV_attestation.html
-// for more information.
-type Attestation struct {
-	// Version of the YubiKey's firmware.
-	Version Version
-	// Serial is the YubiKey's serial number.
-	Serial uint32
-	// Formfactor indicates the physical type of the YubiKey.
-	//
-	// Formfactor may be empty Formfactor(0) for some YubiKeys.
-	Formfactor Formfactor
-
-	// PINPolicy set on the slot.
-	PINPolicy PINPolicy
-	// TouchPolicy set on the slot.
-	TouchPolicy TouchPolicy
-
-	// Slot is the inferred slot the attested key resides in based on the
-	// common name in the attestation. If the slot cannot be determined,
-	// this field will be an empty struct.
-	Slot Slot
-}
-
-func (a *Attestation) addExt(e pkix.Extension) error {
-	if e.Id.Equal(extIDFirmwareVersion) {
-		if len(e.Value) != 3 {
-			return fmt.Errorf("expected 3 bytes for firmware version, got: %d", len(e.Value))
-		}
-		a.Version = Version{
-			Major: int(e.Value[0]),
-			Minor: int(e.Value[1]),
-			Patch: int(e.Value[2]),
-		}
-	} else if e.Id.Equal(extIDSerialNumber) {
-		var serial int64
-		if _, err := asn1.Unmarshal(e.Value, &serial); err != nil {
-			return fmt.Errorf("parsing serial number: %v", err)
-		}
-		if serial < 0 {
-			return fmt.Errorf("serial number was negative: %d", serial)
-		}
-		a.Serial = uint32(serial)
-	} else if e.Id.Equal(extIDKeyPolicy) {
-		if len(e.Value) != 2 {
-			return fmt.Errorf("expected 2 bytes from key policy, got: %d", len(e.Value))
-		}
-		switch e.Value[0] {
-		case 0x01:
-			a.PINPolicy = PINPolicyNever
-		case 0x02:
-			a.PINPolicy = PINPolicyOnce
-		case 0x03:
-			a.PINPolicy = PINPolicyAlways
-		case 0x04:
-			a.PINPolicy = PINPolicyMatchOnce
-		case 0x05:
-			a.PINPolicy = PINPolicyMatchAlways
-		default:
-			return fmt.Errorf("unrecognized pin policy: 0x%x", e.Value[0])
-		}
-		switch e.Value[1] {
-		case 0x01:
-			a.TouchPolicy = TouchPolicyNever
-		case 0x02:
-			a.TouchPolicy = TouchPolicyAlways
-		case 0x03:
-			a.TouchPolicy = TouchPolicyCached
-		default:
-			return fmt.Errorf("unrecognized touch policy: 0x%x", e.Value[1])
-		}
-	} else if e.Id.Equal(extIDFormFactor) {
-		if len(e.Value) != 1 {
-			return fmt.Errorf("expected 1 byte from formfactor, got: %d", len(e.Value))
-		}
-		a.Formfactor = Formfactor(e.Value[0])
-	}
-	return nil
-}
-
-func parseAttestation(slotCert *x509.Certificate) (*Attestation, error) {
-	var a Attestation
-	for _, ext := range slotCert.Extensions {
-		if err := a.addExt(ext); err != nil {
-			return nil, fmt.Errorf("parsing extension: %v", err)
-		}
-	}
-
-	slot, ok := parseSlot(slotCert.Subject.CommonName)
-	if ok {
-		a.Slot = slot
-	}
-
-	return &a, nil
-}
-
-func parseSlot(commonName string) (Slot, bool) {
-	if !strings.HasPrefix(commonName, yubikeySubjectCNPrefix) {
-		return Slot{}, false
-	}
-
-	slotName := strings.TrimPrefix(commonName, yubikeySubjectCNPrefix)
-	key, err := strconv.ParseUint(slotName, 16, 32)
-	if err != nil {
-		return Slot{}, false
-	}
-
-	switch uint32(key) {
-	case SlotAuthentication.Key:
-		return SlotAuthentication, true
-	case SlotSignature.Key:
-		return SlotSignature, true
-	case SlotCardAuthentication.Key:
-		return SlotCardAuthentication, true
-	case SlotKeyManagement.Key:
-		return SlotKeyManagement, true
-	}
-
-	return RetiredKeyManagementSlot(uint32(key))
 }
 
 // Slot combinations pre-defined by this package.
@@ -265,8 +90,6 @@ var (
 	SlotSignature          = Slot{0x9c, 0x5fc10a}
 	SlotCardAuthentication = Slot{0x9e, 0x5fc101}
 	SlotKeyManagement      = Slot{0x9d, 0x5fc10b}
-
-	slotAttestation = Slot{0xf9, 0x5fff01}
 )
 
 var retiredKeyManagementSlots = map[uint32]Slot{
@@ -328,7 +151,6 @@ const (
 	AlgorithmRSA2048
 	AlgorithmRSA3072
 	AlgorithmRSA4096
-	AlgorithmX25519
 )
 
 // PINPolicy represents PIN requirements when signing or decrypting with an
@@ -422,15 +244,12 @@ var originMapInv = map[byte]Origin{
 	0x02: OriginImported,
 }
 
+// algorithmsMap lists the algorithms supported by GenerateKey.
+// RSA key generation is not supported, though existing RSA keys can still sign.
 var algorithmsMap = map[Algorithm]byte{
 	AlgorithmEC256:   algECCP256,
 	AlgorithmEC384:   algECCP384,
 	AlgorithmEd25519: algEd25519,
-	AlgorithmRSA1024: algRSA1024,
-	AlgorithmRSA2048: algRSA2048,
-	AlgorithmRSA3072: algRSA3072,
-	AlgorithmRSA4096: algRSA4096,
-	AlgorithmX25519:  algX25519,
 }
 
 var algorithmsMapInv = map[byte]Algorithm{
@@ -441,37 +260,6 @@ var algorithmsMapInv = map[byte]Algorithm{
 	algRSA2048: AlgorithmRSA2048,
 	algRSA3072: AlgorithmRSA3072,
 	algRSA4096: AlgorithmRSA4096,
-	algX25519:  AlgorithmX25519,
-}
-
-// AttestationCertificate returns the YubiKey's attestation certificate, which
-// is unique to the key and signed by Yubico.
-func (yk *YubiKey) AttestationCertificate() (*x509.Certificate, error) {
-	return yk.Certificate(slotAttestation)
-}
-
-// Attest generates a certificate for a key, signed by the YubiKey's attestation
-// certificate. This can be used to prove a key was generate on a specific
-// YubiKey.
-//
-// This method is only supported for YubiKey versions >= 4.3.0.
-// https://developers.yubico.com/PIV/Introduction/PIV_attestation.html
-//
-// Certificates returned by this method MUST NOT be used for anything other than
-// attestion or determining the slots public key. For example, the certificate
-// is NOT suitable for TLS.
-//
-// If the slot doesn't have a key, the returned error wraps ErrNotFound.
-func (yk *YubiKey) Attest(slot Slot) (*x509.Certificate, error) {
-	cert, err := ykAttest(yk.tx, slot)
-	if err == nil {
-		return cert, nil
-	}
-	var e *apduErr
-	if errors.As(err, &e) && e.sw1 == 0x6A && e.sw2 == 0x80 {
-		return nil, ErrNotFound
-	}
-	return nil, err
 }
 
 func ykAttest(tx *scTx, slot Slot) (*x509.Certificate, error) {
@@ -618,38 +406,6 @@ func (yk *YubiKey) Certificate(slot Slot) (*x509.Certificate, error) {
 		return nil, fmt.Errorf("parsing certificate: %v", err)
 	}
 	return cert, nil
-}
-
-// FormFactor returns the physical form factor of the YubiKey.
-func (yk *YubiKey) FormFactor() (Formfactor, error) {
-	if err := ykSelectApplication(yk.tx, aidManagement[:]); err != nil {
-		return 0, fmt.Errorf("selecting management applet: %v", err)
-	}
-	defer ykSelectApplication(yk.tx, aidPIV[:])
-	// INS_READ_CONFIG = 0x1D
-	// https://github.com/Yubico/yubikey-manager/blob/9fe76be2cbf5e9a3b5a9a8d78411949a028b3745/yubikit/management.py#L512
-	cmd := apdu{instruction: 0x1D}
-	resp, err := yk.tx.Transmit(cmd)
-	if err != nil {
-		return 0, fmt.Errorf("reading device info: %v", err)
-	}
-	if len(resp) < 1 {
-		return 0, fmt.Errorf("invalid response length")
-	}
-	payload := resp[1:]
-	// TAG_FORM_FACTOR = 0x04
-	// https://github.com/Yubico/yubikey-manager/blob/9fe76be2cbf5e9a3b5a9a8d78411949a028b3745/yubikit/management.py#L211
-	formFactorData, err := findTLVTag(payload, 0x04)
-	if err != nil {
-		if err == errTagNotFound {
-			return 0, nil
-		}
-		return 0, fmt.Errorf("parsing response: %v", err)
-	}
-	if len(formFactorData) == 0 {
-		return 0, nil
-	}
-	return Formfactor(formFactorData[0]), nil
 }
 
 // findTLVTag searches through TLV (Tag-Length-Value) encoded data for a
@@ -877,12 +633,6 @@ func decodePublic(b []byte, alg Algorithm) (crypto.PublicKey, error) {
 			return nil, fmt.Errorf("decoding ed25519 public key: %v", err)
 		}
 		return pub, nil
-	case AlgorithmX25519:
-		pub, err := decodeX25519Public(b)
-		if err != nil {
-			return nil, fmt.Errorf("decoding X25519 public key: %v", err)
-		}
-		return pub, nil
 	default:
 		return nil, fmt.Errorf("unsupported algorithm")
 	}
@@ -988,10 +738,9 @@ func pinPolicy(yk *YubiKey, slot Slot) (PINPolicy, error) {
 	if !isStatus(err, 0x6d, 0x00) {
 		return 0, fmt.Errorf("get key info: %v", err)
 	}
-	cert, err := yk.Attest(slot)
+	cert, err := ykAttest(yk.tx, slot)
 	if err != nil {
-		var e *apduErr
-		if errors.As(err, &e) && e.sw1 == 0x6d && e.sw2 == 0x00 {
+		if isStatus(err, 0x6d, 0x00) {
 			// Attestation cert command not supported, probably an older YubiKey.
 			// Guess PINPolicyAlways.
 			//
@@ -1000,28 +749,24 @@ func pinPolicy(yk *YubiKey, slot Slot) (PINPolicy, error) {
 		}
 		return 0, fmt.Errorf("get attestation cert: %v", err)
 	}
-	a, err := parseAttestation(cert)
-	if err != nil {
-		return 0, fmt.Errorf("parse attestation cert: %v", err)
-	}
-	if _, ok := pinPolicyMap[a.PINPolicy]; ok {
-		return a.PINPolicy, nil
+	for _, ext := range cert.Extensions {
+		if !ext.Id.Equal(extIDKeyPolicy) {
+			continue
+		}
+		if len(ext.Value) != 2 {
+			return 0, fmt.Errorf("parse attestation cert: expected 2 bytes from key policy, got: %d", len(ext.Value))
+		}
+		pp, ok := pinPolicyMapInv[ext.Value[0]]
+		if !ok {
+			return 0, fmt.Errorf("parse attestation cert: unrecognized pin policy: 0x%x", ext.Value[0])
+		}
+		return pp, nil
 	}
 	return PINPolicyOnce, nil
 }
 
-// PrivateKey is used to access signing and decryption options for the key
-// stored in the slot. The returned key implements crypto.Signer and/or
-// crypto.Decrypter depending on the key type.
-//
-// If the public key hasn't been stored externally, it can be provided by
-// fetching the slot's attestation certificate:
-//
-//	cert, err := yk.Attest(slot)
-//	if err != nil {
-//		// ...
-//	}
-//	priv, err := yk.PrivateKey(slot, cert.PublicKey, auth)
+// PrivateKey returns a [crypto.Signer] backed by the private key in slot.
+// The public key is typically read from the slot's certificate.
 func (yk *YubiKey) PrivateKey(slot Slot, public crypto.PublicKey, auth KeyAuth) (crypto.PrivateKey, error) {
 	pp := PINPolicyNever
 	if _, ok := pinPolicyMap[auth.PINPolicy]; ok {
@@ -1045,155 +790,9 @@ func (yk *YubiKey) PrivateKey(slot Slot, public crypto.PublicKey, auth KeyAuth) 
 		return &keyEd25519{yk, slot, pub, auth, pp}, nil
 	case *rsa.PublicKey:
 		return &keyRSA{yk, slot, pub, auth, pp}, nil
-	case *ecdh.PublicKey:
-		if crv := pub.Curve(); crv != ecdh.X25519() {
-			return nil, fmt.Errorf("unsupported ecdh curve: %v", crv)
-		}
-		return &X25519PrivateKey{yk, slot, pub, auth, pp}, nil
 	default:
 		return nil, fmt.Errorf("unsupported public key type: %T", public)
 	}
-}
-
-// SetPrivateKeyInsecure is an insecure method which imports a private key into the slot.
-// Users should almost always use GeneratePrivateKey() instead.
-//
-// Importing a private key breaks functionality provided by this package, including
-// AttestationCertificate() and Attest(). There are no stability guarantees for other
-// methods for imported private keys.
-//
-// Keys generated outside of the YubiKey should not be considered hardware-backed,
-// as there's no way to prove the key wasn't copied, exfiltrated, or replaced with malicious
-// material before being imported.
-func (yk *YubiKey) SetPrivateKeyInsecure(key []byte, slot Slot, private crypto.PrivateKey, policy Key) error {
-	// Reference implementation
-	// https://github.com/Yubico/yubico-piv-tool/blob/671a5740ef09d6c5d9d33f6e5575450750b58bde/lib/ykpiv.c#L1812
-
-	params := make([][]byte, 0)
-
-	var paramTag byte
-	var elemLen int
-
-	switch priv := private.(type) {
-	case *rsa.PrivateKey:
-		paramTag = 0x01
-		switch priv.N.BitLen() {
-		case 1024:
-			policy.Algorithm = AlgorithmRSA1024
-			elemLen = 64
-		case 2048:
-			policy.Algorithm = AlgorithmRSA2048
-			elemLen = 128
-		case 3072:
-			policy.Algorithm = AlgorithmRSA3072
-			elemLen = 192
-		case 4096:
-			policy.Algorithm = AlgorithmRSA4096
-			elemLen = 256
-		default:
-			return errUnsupportedKeySize
-		}
-
-		priv.Precompute()
-
-		params = append(params, priv.Primes[0].Bytes())        // P
-		params = append(params, priv.Primes[1].Bytes())        // Q
-		params = append(params, priv.Precomputed.Dp.Bytes())   // dP
-		params = append(params, priv.Precomputed.Dq.Bytes())   // dQ
-		params = append(params, priv.Precomputed.Qinv.Bytes()) // Qinv
-	case *ecdsa.PrivateKey:
-		paramTag = 0x6
-		size := priv.PublicKey.Params().BitSize
-		switch size {
-		case 256:
-			policy.Algorithm = AlgorithmEC256
-			elemLen = 32
-		case 384:
-			policy.Algorithm = AlgorithmEC384
-			elemLen = 48
-		default:
-			return unsupportedCurveError{curve: size}
-		}
-
-		// S value
-		privateKey := make([]byte, elemLen)
-		valueBytes := priv.D.Bytes()
-		padding := len(privateKey) - len(valueBytes)
-		copy(privateKey[padding:], valueBytes)
-
-		params = append(params, privateKey)
-	case ed25519.PrivateKey:
-		paramTag = 0x07
-		elemLen = ed25519.SeedSize
-
-		// seed
-		privateKey := make([]byte, elemLen)
-		copy(privateKey, priv[:32])
-		params = append(params, privateKey)
-	case *ecdh.PrivateKey:
-		if crv := priv.Curve(); crv != ecdh.X25519() {
-			return fmt.Errorf("unsupported ecdh curve: %v", crv)
-		}
-		paramTag = 0x08
-		elemLen = 32
-
-		// seed
-		params = append(params, priv.Bytes())
-	default:
-		return fmt.Errorf("unsupported private key type: %T", private)
-	}
-
-	elemLenASN1 := marshalASN1Length(uint64(elemLen))
-
-	tags := make([]byte, 0)
-	for i, param := range params {
-		tag := paramTag + byte(i)
-		tags = append(tags, tag)
-		tags = append(tags, elemLenASN1...)
-
-		padding := elemLen - len(param)
-		param = append(make([]byte, padding), param...)
-		tags = append(tags, param...)
-	}
-
-	if err := ykAuthenticate(yk.tx, key, yk.rand); err != nil {
-		return fmt.Errorf("authenticating with management key: %w", err)
-	}
-
-	return ykImportKey(yk.tx, tags, slot, policy)
-}
-
-func ykImportKey(tx *scTx, tags []byte, slot Slot, o Key) error {
-	alg, ok := algorithmsMap[o.Algorithm]
-	if !ok {
-		return fmt.Errorf("unsupported algorithm")
-	}
-	tp, ok := touchPolicyMap[o.TouchPolicy]
-	if !ok {
-		return fmt.Errorf("unsupported touch policy")
-	}
-	pp, ok := pinPolicyMap[o.PINPolicy]
-	if !ok {
-		return fmt.Errorf("unsupported pin policy")
-	}
-
-	// This command is a Yubico PIV extension.
-	// https://developers.yubico.com/PIV/Introduction/Yubico_extensions.html
-	cmd := apdu{
-		instruction: insImportKey,
-		param1:      alg,
-		param2:      byte(slot.Key),
-		data: append(tags, []byte{
-			tagPINPolicy, 0x01, pp,
-			tagTouchPolicy, 0x01, tp,
-		}...),
-	}
-
-	if _, err := tx.Transmit(cmd); err != nil {
-		return fmt.Errorf("command failed: %w", err)
-	}
-
-	return nil
 }
 
 // ECDSAPrivateKey is a crypto.PrivateKey implementation for ECDSA
@@ -1297,33 +896,6 @@ func (k *ECDSAPrivateKey) ECDH(peer *ecdh.PublicKey) ([]byte, error) {
 	})
 }
 
-// X25519PrivateKey is a crypto.PrivateKey implementation for X25519 keys. It
-// implements the method ECDH to perform Diffie-Hellman key agreements.
-//
-// Keys returned by YubiKey.PrivateKey() may be type asserted to
-// *X25519PrivateKey, if the slot contains an X25519 key.
-type X25519PrivateKey struct {
-	yk   *YubiKey
-	slot Slot
-	pub  *ecdh.PublicKey
-	auth KeyAuth
-	pp   PINPolicy
-}
-
-func (k *X25519PrivateKey) Public() crypto.PublicKey {
-	return k.pub
-}
-
-// ECDH performs an ECDH exchange and returns the shared secret.
-//
-// Peer's public key must use the same algorithm as the key in this slot, or an
-// error will be returned.
-func (k *X25519PrivateKey) ECDH(peer *ecdh.PublicKey) ([]byte, error) {
-	return k.auth.do(k.yk, k.pp, func(tx *scTx) ([]byte, error) {
-		return ykECDHX25519(tx, k.slot, k.pub, peer)
-	})
-}
-
 type keyEd25519 struct {
 	yk   *YubiKey
 	slot Slot
@@ -1357,12 +929,6 @@ func (k *keyRSA) Public() crypto.PublicKey {
 func (k *keyRSA) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
 	return k.auth.do(k.yk, k.pp, func(tx *scTx) ([]byte, error) {
 		return ykSignRSA(tx, rand, k.slot, k.pub, digest, opts)
-	})
-}
-
-func (k *keyRSA) Decrypt(rand io.Reader, msg []byte, opts crypto.DecrypterOpts) ([]byte, error) {
-	return k.auth.do(k.yk, k.pp, func(tx *scTx) ([]byte, error) {
-		return ykDecryptRSA(tx, k.slot, k.pub, msg)
 	})
 }
 
@@ -1407,38 +973,6 @@ func ykSignECDSA(tx *scTx, slot Slot, pub *ecdsa.PublicKey, digest []byte) ([]by
 		return nil, fmt.Errorf("unmarshal response signature: %v", err)
 	}
 	return rs, nil
-}
-
-func ykECDHX25519(tx *scTx, slot Slot, pub *ecdh.PublicKey, peer *ecdh.PublicKey) ([]byte, error) {
-	if crv := pub.Curve(); crv != ecdh.X25519() {
-		return nil, fmt.Errorf("unsupported ecdh curve: %v", crv)
-	}
-	if pub.Curve() != peer.Curve() {
-		return nil, errMismatchingAlgorithms
-	}
-	cmd := apdu{
-		instruction: insAuthenticate,
-		param1:      algX25519,
-		param2:      byte(slot.Key),
-		data: marshalASN1(0x7c,
-			append([]byte{0x82, 0x00},
-				marshalASN1(0x85, peer.Bytes())...)),
-	}
-	resp, err := tx.Transmit(cmd)
-	if err != nil {
-		return nil, fmt.Errorf("command failed: %w", err)
-	}
-
-	sig, _, err := unmarshalASN1(resp, 1, 0x1c) // 0x7c
-	if err != nil {
-		return nil, fmt.Errorf("unmarshal response: %v", err)
-	}
-	sharedSecret, _, err := unmarshalASN1(sig, 2, 0x02) // 0x82
-	if err != nil {
-		return nil, fmt.Errorf("unmarshal response signature: %v", err)
-	}
-
-	return sharedSecret, nil
 }
 
 func ykSignEd25519(tx *scTx, slot Slot, pub ed25519.PublicKey, message []byte, opts crypto.SignerOpts) ([]byte, error) {
@@ -1543,16 +1077,6 @@ func decodeRSAPublic(b []byte) (*rsa.PublicKey, error) {
 	return &rsa.PublicKey{N: &n, E: int(e.Int64())}, nil
 }
 
-func decodeX25519Public(b []byte) (*ecdh.PublicKey, error) {
-	// Adaptation of
-	// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-73-4.pdf#page=95
-	p, _, err := unmarshalASN1(b, 2, 0x06)
-	if err != nil {
-		return nil, fmt.Errorf("unmarshal points: %v", err)
-	}
-	return ecdh.X25519().NewPublicKey(p)
-}
-
 func rsaAlg(pub *rsa.PublicKey) (byte, error) {
 	size := pub.N.BitLen()
 	switch size {
@@ -1567,42 +1091,6 @@ func rsaAlg(pub *rsa.PublicKey) (byte, error) {
 	default:
 		return 0, fmt.Errorf("unsupported rsa key size: %d", size)
 	}
-}
-
-func ykDecryptRSA(tx *scTx, slot Slot, pub *rsa.PublicKey, data []byte) ([]byte, error) {
-	alg, err := rsaAlg(pub)
-	if err != nil {
-		return nil, err
-	}
-	cmd := apdu{
-		instruction: insAuthenticate,
-		param1:      alg,
-		param2:      byte(slot.Key),
-		data: marshalASN1(0x7c,
-			append([]byte{0x82, 0x00},
-				marshalASN1(0x81, data)...)),
-	}
-	resp, err := tx.Transmit(cmd)
-	if err != nil {
-		return nil, fmt.Errorf("command failed: %w", err)
-	}
-
-	sig, _, err := unmarshalASN1(resp, 1, 0x1c) // 0x7c
-	if err != nil {
-		return nil, fmt.Errorf("unmarshal response: %v", err)
-	}
-	decrypted, _, err := unmarshalASN1(sig, 2, 0x02) // 0x82
-	if err != nil {
-		return nil, fmt.Errorf("unmarshal response signature: %v", err)
-	}
-	// Decrypted blob contains a bunch of random data. Look for a NULL byte which
-	// indicates where the plain text starts.
-	for i := 2; i+1 < len(decrypted); i++ {
-		if decrypted[i] == 0x00 {
-			return decrypted[i+1:], nil
-		}
-	}
-	return nil, fmt.Errorf("invalid pkcs#1 v1.5 padding")
 }
 
 // PKCS#1 v15 is largely informed by the standard library
