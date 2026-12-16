@@ -359,7 +359,8 @@ func (c *Card) Plug() {
 // session state (selected applet and verified PIN). While one connection holds
 // a transaction, Begin and Transmit on other connections block. Closing with
 // [piv.ResetCard] or [piv.UnpowerCard] clears volatile state and invalidates
-// all other open connections until they close.
+// all other open connections until they close, unless the closing connection
+// still holds a transaction (in which case macOS ignores the disposition).
 func NewBackend(cards ...*Card) piv.Backend {
 	return &backend{cards: cards}
 }
@@ -505,10 +506,12 @@ func (c *conn) Close(d piv.Disposition) error {
 		return nil
 	}
 	c.card.conns = slices.DeleteFunc(c.card.conns, func(other *conn) bool { return other == c })
-	if c.card.transaction == c {
+	held := c.card.transaction == c
+	if held {
 		c.card.transaction = nil
 	}
-	if d != piv.LeaveCard {
+	// macOS PC/SC ignores ResetCard/UnpowerCard if the connection still holds a transaction.
+	if d != piv.LeaveCard && !held {
 		c.card.session = session{}
 		for _, other := range c.card.conns {
 			other.reset = true

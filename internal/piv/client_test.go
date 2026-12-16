@@ -896,6 +896,26 @@ func testCardReset(t *testing.T, tg target) {
 		}
 		yk.Close()
 	}
+
+	// On macOS PC/SC, closing a connection while it still holds a transaction
+	// ignores ResetCard and leaves volatile state intact (on firmware < 5.0,
+	// the next connection's SELECT PIV clears the PIN anyway).
+	yk, c := tg.shared(t)
+	if serial, err := yk.Serial(); err != nil || serial != tg.serial {
+		t.Fatalf("Serial() = %d, %v, want %d", serial, err, tg.serial)
+	}
+	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(piv.ResetCard); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := verified(t, tg.connect(t)), tg.atLeast(5, 0); got != want {
+		t.Errorf("after a reset by a connection that held a transaction, the PIN is verified: %v, want %v", got, want)
+	}
 }
 
 // testOtherApplication verifies that selecting a non-PIV applet (OpenPGP) on
