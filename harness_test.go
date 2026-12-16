@@ -12,6 +12,7 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log"
@@ -132,6 +133,126 @@ func (e *env) otherProgramKey() crypto.PublicKey {
 		e.t.Fatal(err)
 	}
 	return pub
+}
+
+// olderSetup simulates a YubiKey set up by an earlier version of yubikey-agent
+// (PIN-protected management key and slot 9a key, without the pivman flag).
+func (e *env) olderSetup(pin string) ssh.PublicKey {
+	e.t.Helper()
+	yk, err := openYK(&e.agent.client, piv.Exclusive)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer yk.Close()
+	key := e.otherToolAccess(yk, pin, false)
+	pub, err := yk.GenerateKey(key, piv.SlotAuthentication, piv.Key{
+		Algorithm:   piv.AlgorithmEC256,
+		PINPolicy:   piv.PINPolicyOnce,
+		TouchPolicy: piv.TouchPolicyAlways,
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	cert, err := newCertificate(pub)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := yk.SetCertificate(key, piv.SlotAuthentication, cert); err != nil {
+		e.t.Fatal(err)
+	}
+	sshKey, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return sshKey
+}
+
+// otherToolSetup simulates a YubiKey configured by another tool such as
+// age-plugin-yubikey (PIN-protected management key with pivman flag, and a key
+// in retired slot 0x82).
+func (e *env) otherToolSetup(pin string) *x509.Certificate {
+	e.t.Helper()
+	yk, err := openYK(&e.agent.client, piv.Exclusive)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer yk.Close()
+	key := e.otherToolAccess(yk, pin, true)
+	slot, _ := piv.RetiredKeyManagementSlot(0x82)
+	pub, err := yk.GenerateKey(key, slot, piv.Key{
+		Algorithm:   piv.AlgorithmEC256,
+		PINPolicy:   piv.PINPolicyOnce,
+		TouchPolicy: piv.TouchPolicyAlways,
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	cert, err := newCertificate(pub)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := yk.SetCertificate(key, slot, cert); err != nil {
+		e.t.Fatal(err)
+	}
+	return cert
+}
+
+// otherToolAccess rotates the default PIN, PUK, and management key on yk,
+// storing the management key in PIN-protected metadata (and setting the pivman
+// flag if mark is true).
+func (e *env) otherToolAccess(yk *piv.YubiKey, pin string, mark bool) []byte {
+	e.t.Helper()
+	key := make([]byte, 24)
+	rand.Read(key)
+	if err := yk.SetManagementKey(piv.DefaultManagementKey, key); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := yk.SetMetadata(key, &piv.Metadata{ManagementKey: &key}); err != nil {
+		e.t.Fatal(err)
+	}
+	if mark {
+		if err := yk.SetManagementKeyStored(key); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	if err := yk.SetPIN(piv.DefaultPIN, pin); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := yk.SetPUK(piv.DefaultPUK, pin); err != nil {
+		e.t.Fatal(err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pin = pin
+	return key
+}
+
+func (e *env) managementKey(pin string) []byte {
+	e.t.Helper()
+	yk := e.otherProgram()
+	if err := yk.Begin(); err != nil {
+		e.t.Fatal(err)
+	}
+	defer yk.End()
+	m, err := yk.Metadata(pin)
+	if err != nil || m.ManagementKey == nil {
+		e.t.Fatalf("Metadata() = %+v, %v, want the management key", m, err)
+	}
+	return *m.ManagementKey
+}
+
+func (e *env) marked() bool {
+	e.t.Helper()
+	yk := e.otherProgram()
+	if err := yk.Begin(); err != nil {
+		e.t.Fatal(err)
+	}
+	defer yk.End()
+	stored, err := yk.ManagementKeyStored()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return stored
 }
 
 // duringPrompt registers f to run inside each PIN prompt before answering.
@@ -277,6 +398,13 @@ func (e *env) setup(pin string) []ssh.PublicKey {
 	return keys
 }
 
+// samePublicKeys reports whether a and b are the same keys in the same order.
+func samePublicKeys(a, b []ssh.PublicKey) bool {
+	return slices.EqualFunc(a, b, func(x, y ssh.PublicKey) bool {
+		return bytes.Equal(x.Marshal(), y.Marshal())
+	})
+}
+
 // runSetup runs "yubikey-agent -setup" with pin and repeat as the two PIN
 // inputs, returning the captured stdout and any error.
 func (e *env) runSetup(pin, repeat string) (output string, err error) {
@@ -307,11 +435,11 @@ func (e *env) typeSetup(pins ...string) (output string, err error) {
 // runReset executes runReset with answer as the confirmation input.
 func (e *env) runReset(answer string) error {
 	e.t.Helper()
-	yk, err := openYK(&e.agent.client, piv.Exclusive)
+	yk, err := openYK(&e.agent.client, piv.Shared)
 	if err != nil {
 		e.t.Fatalf("reset can't open the YubiKey: %v", err)
 	}
-	defer yk.Close()
+	defer yk.CloseWith(piv.ResetCard)
 	return runReset(yk, strings.NewReader(answer+"\n"), &bytes.Buffer{})
 }
 
