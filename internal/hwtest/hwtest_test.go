@@ -77,8 +77,8 @@ func TestGuard(t *testing.T) {
 		if n, err := yk.Retries(); err != nil || n != 3 {
 			t.Errorf("Retries() = %d, %v", n, err)
 		}
-		if _, err := yk.AttestationCertificate(); err != nil {
-			t.Errorf("AttestationCertificate(): %v", err)
+		if _, err := yk.Certificate(piv.SlotAuthentication); !errors.Is(err, piv.ErrNotFound) {
+			t.Errorf("Certificate() of an empty slot: %v", err)
 		}
 		// Mutating or retry-consuming commands must be blocked.
 		if err := yk.VerifyPIN("000000"); err == nil || !strings.Contains(err.Error(), "not sending") {
@@ -115,8 +115,8 @@ func TestGuardOtherCard(t *testing.T) {
 			t.Errorf("Serial() of another card: %v", err)
 		}
 		// Once poisoned by a wrong serial number, all commands fail—even reads.
-		if _, err := yk.AttestationCertificate(); err == nil || !strings.Contains(err.Error(), "refusing") {
-			t.Errorf("AttestationCertificate() of another card: %v", err)
+		if _, err := yk.Certificate(piv.SlotAuthentication); err == nil || !strings.Contains(err.Error(), "refusing") {
+			t.Errorf("Certificate() of another card: %v", err)
 		}
 		if err := yk.Reset(); err == nil {
 			t.Error("Reset of another card worked")
@@ -403,17 +403,13 @@ func TestCompare(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		priv, err := yk.PrivateKey(piv.SlotAuthentication, pub, piv.KeyAuth{})
+		// Passing a PIN forces PrivateKey to look up the slot's PIN policy,
+		// which sends ATTEST on firmware without GET METADATA.
+		priv, err := yk.PrivateKey(piv.SlotAuthentication, pub, piv.KeyAuth{PIN: piv.DefaultPIN})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := priv.(crypto.Signer).Sign(rand.Reader, make([]byte, 32), crypto.SHA256); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := yk.Attest(piv.SlotAuthentication); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := yk.AttestationCertificate(); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := yk.Certificate(piv.SlotSignature); !errors.Is(err, piv.ErrNotFound) {

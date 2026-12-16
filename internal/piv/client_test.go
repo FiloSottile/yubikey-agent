@@ -354,9 +354,6 @@ func testSetup(t *testing.T, tg target) {
 	if m.ManagementKey == nil || !bytes.Equal(*m.ManagementKey, key) {
 		t.Error("Metadata() didn't return the management key")
 	}
-	if _, err := yk.AttestationCertificate(); err != nil {
-		t.Errorf("AttestationCertificate(): %v", err)
-	}
 
 	prompts := 0
 	priv, err := yk.PrivateKey(piv.SlotAuthentication, pub, piv.KeyAuth{PINPrompt: func() (string, error) {
