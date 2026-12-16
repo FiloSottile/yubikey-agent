@@ -15,8 +15,8 @@ import (
 	"github.com/twpayne/go-pinentry-minimal/pinentry"
 )
 
-func getPIN(serial uint32, retries int) (string, error) {
-	client, err := pinentry.NewClient(
+func getPIN(serial uint32, retries int, wrong bool) (string, error) {
+	options := []pinentry.ClientOption{
 		pinentry.WithBinaryNameFromGnuPGAgentConf(),
 		pinentry.WithGPGTTY(),
 		pinentry.WithTitle("yubikey-agent PIN Prompt"),
@@ -26,7 +26,11 @@ func getPIN(serial uint32, retries int) (string, error) {
 		// https://gist.github.com/mdeguzis/05d1f284f931223624834788da045c65#file-info-pinentry-L324
 		pinentry.WithOption(pinentry.OptionAllowExternalPasswordCache),
 		pinentry.WithKeyInfo(fmt.Sprintf("--yubikey-id-%d", serial)),
-	)
+	}
+	if wrong {
+		options = append(options, pinentry.WithError("Wrong PIN, try again."))
+	}
+	client, err := pinentry.NewClient(options...)
 	if err != nil {
 		return "", err
 	}

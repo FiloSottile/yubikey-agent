@@ -18,7 +18,8 @@ var scriptTemplate = template.Must(template.New("script").Parse(`
 var app = Application.currentApplication()
 app.includeStandardAdditions = true
 app.displayDialog(
-	"YubiKey serial number: {{ .Serial }} " +
+	{{ if .Wrong }}"Wrong PIN, try again.\n\n" +
+	{{ end }}"YubiKey serial number: {{ .Serial }} " +
 	"({{ .Tries }} tries remaining)\n\n" +
 	"Please enter your PIN:", {
     defaultAnswer: "",
@@ -29,10 +30,10 @@ app.displayDialog(
     hiddenAnswer: true,
 })`))
 
-func getPIN(serial uint32, retries int) (string, error) {
+func getPIN(serial uint32, retries int, wrong bool) (string, error) {
 	script := new(bytes.Buffer)
 	if err := scriptTemplate.Execute(script, map[string]interface{}{
-		"Serial": serial, "Tries": retries,
+		"Serial": serial, "Tries": retries, "Wrong": wrong,
 	}); err != nil {
 		return "", err
 	}

@@ -22,6 +22,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -128,8 +129,9 @@ type Agent struct {
 	client piv.Client
 
 	// prompt asks the user for the PIN of the YubiKey with the given serial
-	// number and remaining retries. If nil, defaults to the system pinentry.
-	prompt func(serial uint32, retries int) (string, error)
+	// number and remaining retries, indicating a prior wrong entry when wrong
+	// is true. If nil, defaults to the system pinentry.
+	prompt func(serial uint32, retries int, wrong bool) (string, error)
 
 	// notify displays a user notification. If nil, defaults to desktop
 	// notifications via showNotification.
@@ -249,11 +251,11 @@ func (a *Agent) Close() error {
 	return nil
 }
 
-func (a *Agent) getPIN(retries int) (string, error) {
+func (a *Agent) getPIN(retries int, wrong bool) (string, error) {
 	if a.prompt != nil {
-		return a.prompt(a.serial, retries)
+		return a.prompt(a.serial, retries, wrong)
 	}
-	return getPIN(a.serial, retries)
+	return getPIN(a.serial, retries, wrong)
 }
 
 // List returns the SSH public key stored on the YubiKey.
@@ -407,6 +409,91 @@ func (a *Agent) lookup(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, e
 	return s.(ssh.AlgorithmSigner), policy, nil
 }
 
+// unlock begins a transaction, resolves key, and verifies the PIN if required.
+// On success, the caller holds the transaction and must call a.yk.End.
+//
+// Wrong PINs are retried within the same call until verification succeeds,
+// the user cancels, the PIN becomes blocked, or the same wrong PIN is repeated.
+func (a *Agent) unlock(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, error) {
+	var rejected []string
+	for {
+		st, err := a.begin()
+		if err != nil {
+			return nil, 0, fmt.Errorf("could not reach YubiKey: %w", err)
+		}
+		s, policy, err := a.lookup(key)
+		if err != nil {
+			a.yk.End()
+			return nil, 0, err
+		}
+
+		// Verify the PIN before attempting to sign: hardware checks touch
+		// before PIN and returns the same 6982 status if either is missing.
+		if policy != piv.PINPolicyAlways && (policy != piv.PINPolicyOnce || st.Verified) {
+			return s, policy, nil
+		}
+
+		// Release the transaction while waiting for user input so other
+		// processes can use the YubiKey.
+		a.yk.End()
+		if !st.Verified && st.Retries == 0 {
+			return nil, 0, a.pinBlocked()
+		}
+		pin, err := a.getPIN(st.Retries, len(rejected) > 0)
+		if err != nil {
+			return nil, 0, fmt.Errorf("pin prompt: %v", err)
+		}
+		// Reject a repeated wrong PIN without sending it to the card, so a
+		// password manager or cached entry cannot burn through remaining tries.
+		if slices.Contains(rejected, pin) {
+			log.Println("The PIN prompt gave the same wrong PIN again. It was not sent to the YubiKey a second time.")
+			a.showNotification("The same wrong PIN was entered again. It was not sent to the YubiKey a second time.")
+			return nil, 0, errors.New("the PIN prompt gave the same wrong PIN again")
+		}
+
+		if _, err := a.begin(); err != nil {
+			return nil, 0, fmt.Errorf("could not reach YubiKey: %w", err)
+		}
+		// Re-lookup after re-acquiring the transaction in case card state
+		// changed during the prompt. Send VerifyPIN last, immediately before
+		// signing, as required by YubiKey 4 for PINPolicyAlways.
+		if s, policy, err = a.lookup(key); err != nil {
+			a.yk.End()
+			return nil, 0, err
+		}
+		err = a.yk.VerifyPIN(pin)
+		if err == nil {
+			return s, policy, nil
+		}
+		a.yk.End()
+		var wrong piv.AuthErr
+		if !errors.As(err, &wrong) {
+			return nil, 0, err
+		}
+		if wrong.Retries == 0 {
+			return nil, 0, a.pinBlocked()
+		}
+		log.Printf("Wrong PIN for the YubiKey, %d tries left.", wrong.Retries)
+		rejected = append(rejected, pin)
+	}
+}
+
+func (a *Agent) pinBlocked() error {
+	log.Println("The PIN of the YubiKey is blocked after too many wrong tries.")
+	log.Println("Unblock it with the PUK, which yubikey-agent -setup set to the same value as the PIN:")
+	log.Println("    ykman piv access unblock-pin")
+	a.showNotification("The YubiKey PIN is blocked after too many wrong tries. Unblock it with the PUK: ykman piv access unblock-pin")
+	return errors.New("the PIN of the YubiKey is blocked")
+}
+
+func (a *Agent) showNotification(message string) {
+	if a.notify != nil {
+		a.notify(message)
+		return
+	}
+	showNotification(message)
+}
+
 func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 	return a.SignWithFlags(key, data, 0)
 }
@@ -414,40 +501,9 @@ func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	st, err := a.begin()
+	s, policy, err := a.unlock(key)
 	if err != nil {
-		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
-	}
-	s, policy, err := a.lookup(key)
-	if err != nil {
-		a.yk.End()
 		return nil, err
-	}
-
-	// Verify the PIN before attempting to sign: hardware checks touch before
-	// PIN and returns the same 6982 status if either is missing.
-	if policy == piv.PINPolicyAlways || policy == piv.PINPolicyOnce && !st.Verified {
-		// Release the transaction while waiting for user input so other
-		// processes can use the YubiKey.
-		a.yk.End()
-		pin, err := a.getPIN(st.Retries)
-		if err != nil {
-			return nil, fmt.Errorf("pin prompt: %v", err)
-		}
-		if _, err := a.begin(); err != nil {
-			return nil, fmt.Errorf("could not reach YubiKey: %w", err)
-		}
-		// Re-lookup after re-acquiring the transaction in case card state
-		// changed during the prompt. Send VerifyPIN last, immediately before
-		// signing, as required by YubiKey 4 for PINPolicyAlways.
-		if s, policy, err = a.lookup(key); err != nil {
-			a.yk.End()
-			return nil, err
-		}
-		if err := a.yk.VerifyPIN(pin); err != nil {
-			a.yk.End()
-			return nil, err
-		}
 	}
 	defer a.yk.End()
 
@@ -470,11 +526,7 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 				timer.Stop()
 				return
 			}
-			if a.notify != nil {
-				a.notify("Waiting for YubiKey touch...")
-				return
-			}
-			showNotification("Waiting for YubiKey touch...")
+			a.showNotification("Waiting for YubiKey touch...")
 		}()
 		return s.SignWithAlgorithm(rand.Reader, data, alg)
 	}

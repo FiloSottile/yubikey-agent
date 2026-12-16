@@ -232,6 +232,99 @@ func TestWrongPIN(t *testing.T) {
 	})
 }
 
+// TestRetryPIN verifies that wrong PINs are retried within the same Sign call,
+// indicating the failure and remaining tries without requesting a touch.
+func TestRetryPIN(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.setup("hunter22")[0]
+		e.answer("hunter33", "hunter44")
+		if err := e.sign(key); err != nil {
+			t.Fatalf("signature with two wrong PINs and then the right one: %v", err)
+		}
+		if got := e.prompts(); !slices.Equal(got, []int{3, 2, 1}) {
+			t.Errorf("the PIN prompts had %v tries left, want 3, 2 and 1", got)
+		}
+		if got := e.card.Touches(); got != 1 {
+			t.Errorf("the YubiKey was touched %d times for one signature", got)
+		}
+		// Verify retries reset to 3 after the successful PIN entry.
+		e.agent.Close()
+		if err := e.sign(key); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.prompts(); !slices.Equal(got, []int{3, 2, 1, 3}) {
+			t.Errorf("the PIN prompts had %v tries left, want 3 after the right PIN", got)
+		}
+		if got := e.saidWrong(); !slices.Equal(got, []bool{false, true, true, false}) {
+			t.Errorf("the PIN prompts said \"wrong PIN\" %v, want only the two after a wrong PIN", got)
+		}
+	})
+}
+
+// TestSameWrongPIN verifies that repeating a wrong PIN fails immediately
+// without consuming another retry on the YubiKey.
+func TestSameWrongPIN(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.setup("hunter22")[0]
+		e.answer("hunter33", "hunter33")
+		if err := e.sign(key); err == nil {
+			t.Error("the agent signed with a wrong PIN")
+		}
+		if got := e.card.Touches(); got != 0 {
+			t.Errorf("the YubiKey was touched %d times without the PIN", got)
+		}
+		if got := e.notifications(); len(got) != 1 || !strings.Contains(got[0], "same wrong PIN") {
+			t.Errorf("the notifications were %q, want one about the same wrong PIN", got)
+		}
+		if err := e.sign(key); err != nil {
+			t.Fatalf("signature after the same wrong PIN twice: %v", err)
+		}
+		if got := e.prompts(); !slices.Equal(got, []int{3, 2, 2}) {
+			t.Errorf("the PIN prompts had %v tries left, want 3, 2 and 2", got)
+		}
+	})
+}
+
+// TestBlockedPIN verifies that a blocked PIN notifies the user and suppresses
+// further PIN prompts.
+func TestBlockedPIN(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.setup("hunter22")[0]
+		e.answer("hunter31", "hunter32", "hunter33")
+		if err := e.sign(key); err == nil {
+			t.Error("the agent signed with three wrong PINs")
+		}
+		if got := e.prompts(); !slices.Equal(got, []int{3, 2, 1}) {
+			t.Errorf("the PIN prompts had %v tries left, want 3, 2 and 1", got)
+		}
+		blocked := func(what string, want int) {
+			t.Helper()
+			got := e.notifications()
+			if len(got) != want || !strings.Contains(got[len(got)-1], "blocked") {
+				t.Errorf("%s the notifications were %q, want %d and the last about the blocked PIN", what, got, want)
+			}
+		}
+		blocked("after the third wrong PIN", 1)
+		if !strings.Contains(e.logged(), "ykman piv access unblock-pin") {
+			t.Errorf("the log doesn't say how to unblock the PIN:\n%s", e.logged())
+		}
+
+		if err := e.sign(key); err == nil {
+			t.Error("the agent signed with a blocked PIN")
+		}
+		blocked("for a signature with a blocked PIN", 2)
+		if got := e.prompts(); len(got) != 3 {
+			t.Errorf("the agent asked for a blocked PIN: prompts %v", got)
+		}
+		if got := e.card.Touches(); got != 0 {
+			t.Errorf("the YubiKey was touched %d times without the PIN", got)
+		}
+		if listed := e.keys(); !sameKeys(listed, []ssh.PublicKey{key}) {
+			t.Errorf("with a blocked PIN the agent lists %v", listed)
+		}
+	})
+}
+
 // TestCancelPIN verifies that cancelling the PIN prompt fails the signature
 // without requesting a touch or consuming a PIN retry.
 func TestCancelPIN(t *testing.T) {

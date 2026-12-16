@@ -57,7 +57,8 @@ type env struct {
 	pin      string   // PIN configured during setup
 	answers  []string // queued responses for upcoming PIN prompts
 	onPrompt func()   // called while a PIN prompt is open
-	prompted []int
+	prompted []int    // tries left shown by each PIN prompt
+	wrong    []bool   // whether each PIN prompt said the last PIN was wrong
 	notified []string
 }
 
@@ -194,13 +195,14 @@ func (e *env) otherProgram() *piv.YubiKey {
 }
 
 // prompt implements Agent.prompt for the test harness.
-func (e *env) prompt(serial uint32, retries int) (string, error) {
+func (e *env) prompt(serial uint32, retries int, wrong bool) (string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if serial != testSerial {
 		e.t.Errorf("the PIN prompt is for YubiKey #%d, want #%d", serial, testSerial)
 	}
 	e.prompted = append(e.prompted, retries)
+	e.wrong = append(e.wrong, wrong)
 	if f := e.onPrompt; f != nil {
 		e.mu.Unlock()
 		f()
@@ -235,6 +237,13 @@ func (e *env) prompts() []int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return slices.Clone(e.prompted)
+}
+
+// saidWrong returns the wrong-PIN flag passed to every PIN prompt so far.
+func (e *env) saidWrong() []bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.wrong)
 }
 
 // notifications returns all notification messages displayed so far.
