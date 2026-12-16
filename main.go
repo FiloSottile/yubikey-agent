@@ -231,6 +231,11 @@ func (a *Agent) getPIN() (string, error) {
 	return getPIN(a.serial, r)
 }
 
+// List returns the SSH public key stored on the YubiKey.
+//
+// If the YubiKey has not been set up, List returns an empty list rather than
+// an error, because some SSH clients abort authentication entirely when an
+// agent returns an error from List.
 func (a *Agent) List() ([]*agent.Key, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -239,6 +244,10 @@ func (a *Agent) List() ([]*agent.Key, error) {
 	}
 
 	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
+	if errors.Is(err, piv.ErrNotFound) {
+		log.Println("The YubiKey has no SSH key, run yubikey-agent -setup to make one.")
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -279,6 +288,9 @@ func (a *Agent) Signers() ([]ssh.Signer, error) {
 
 func (a *Agent) signers() ([]ssh.Signer, error) {
 	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
+	if errors.Is(err, piv.ErrNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -61,6 +61,50 @@ func TestList(t *testing.T) {
 	})
 }
 
+// TestListNotSetUp verifies that List returns an empty list (not an error) for
+// an unconfigured or freshly reset YubiKey, since some SSH clients abort
+// authentication if an agent fails to list keys.
+func TestListNotSetUp(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		if keys := e.keys(); len(keys) != 0 {
+			t.Errorf("the agent lists %d keys, want none", len(keys))
+		}
+		e.agent.Close()
+
+		// A freshly reset YubiKey should also list no keys.
+		e.setup("hunter22")
+		if err := e.runReset("delete"); err != nil {
+			t.Fatalf("reset: %v", err)
+		}
+		if keys := e.keys(); len(keys) != 0 {
+			t.Errorf("after a reset the agent lists %d keys, want none", len(keys))
+		}
+	})
+}
+
+// TestListNoCertificate verifies that List returns an empty list when slot 9a
+// contains a key without a certificate.
+func TestListNoCertificate(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		yk, err := openYK(&e.agent.client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, piv.Key{
+			Algorithm:   piv.AlgorithmEC256,
+			PINPolicy:   piv.PINPolicyOnce,
+			TouchPolicy: piv.TouchPolicyAlways,
+		})
+		yk.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if keys := e.keys(); len(keys) != 0 {
+			t.Errorf("the agent lists %d keys, want none", len(keys))
+		}
+	})
+}
+
 // brokenBackend simulates an unavailable PC/SC service.
 type brokenBackend struct{ piv.Backend }
 
