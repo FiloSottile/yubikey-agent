@@ -262,47 +262,42 @@ func testManagementKey(t *testing.T, tg target) {
 	}
 }
 
-// testPINPolicy verifies that PrivateKey discovers each slot's PIN policy and
-// prompts for the PIN the expected number of times.
+// testPINPolicy verifies PINPolicy and the VerifyPIN requirements of each policy.
 func testPINPolicy(t *testing.T, tg target) {
 	yk := tg.open(t)
 	for _, tt := range []struct {
-		slot    piv.Slot
-		policy  piv.PINPolicy
-		prompts int // expected PIN prompts across two signatures
+		slot   piv.Slot
+		policy piv.PINPolicy
 	}{
-		{piv.SlotCardAuthentication, piv.PINPolicyNever, 0},
-		{piv.SlotAuthentication, piv.PINPolicyOnce, 1},
-		{piv.SlotSignature, piv.PINPolicyAlways, 2},
+		{piv.SlotCardAuthentication, piv.PINPolicyNever},
+		{piv.SlotAuthentication, piv.PINPolicyOnce},
+		{piv.SlotSignature, piv.PINPolicyAlways},
 	} {
-		pub, err := yk.GenerateKey(piv.DefaultManagementKey, tt.slot, piv.Key{
-			Algorithm:   piv.AlgorithmEC256,
-			PINPolicy:   tt.policy,
-			TouchPolicy: piv.TouchPolicyNever,
-		})
-		if err != nil {
-			t.Fatal(err)
+		sign := signer(t, yk, tt.slot, tt.policy, piv.TouchPolicyNever)
+		if got, err := yk.PINPolicy(tt.slot); err != nil || got != tt.policy {
+			t.Errorf("slot %x: PINPolicy() = %v, %v, want %v", tt.slot.Key, got, err, tt.policy)
 		}
-		prompts := 0
-		priv, err := yk.PrivateKey(tt.slot, pub, piv.KeyAuth{PINPrompt: func() (string, error) {
-			prompts++
-			return piv.DefaultPIN, nil
-		}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		digest := sha256.Sum256([]byte("hello"))
-		for range 2 {
-			sig, err := priv.(crypto.Signer).Sign(rand.Reader, digest[:], crypto.SHA256)
-			if err != nil {
-				t.Fatalf("slot %x: %v", tt.slot.Key, err)
+		if tt.policy != piv.PINPolicyNever {
+			if err := sign(); !errors.Is(err, piv.ErrSecurityStatus) {
+				t.Errorf("slot %x: signature without the PIN: %v, want ErrSecurityStatus", tt.slot.Key, err)
 			}
-			if !ecdsa.VerifyASN1(pub.(*ecdsa.PublicKey), digest[:], sig) {
-				t.Errorf("slot %x: the signature doesn't verify", tt.slot.Key)
+			if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+				t.Fatal(err)
 			}
 		}
-		if prompts != tt.prompts {
-			t.Errorf("slot %x: PINPrompt called %d times, want %d", tt.slot.Key, prompts, tt.prompts)
+		if err := sign(); err != nil {
+			t.Fatalf("slot %x: %v", tt.slot.Key, err)
+		}
+		if tt.policy == piv.PINPolicyAlways {
+			if err := sign(); !errors.Is(err, piv.ErrSecurityStatus) {
+				t.Errorf("slot %x: second signature after one PIN: %v, want ErrSecurityStatus", tt.slot.Key, err)
+			}
+			if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := sign(); err != nil {
+			t.Fatalf("slot %x: second signature: %v", tt.slot.Key, err)
 		}
 	}
 	if _, err := yk.Certificate(piv.SlotAuthentication); err != piv.ErrNotFound && !bytes.Contains([]byte(fmt.Sprint(err)), []byte("not found")) {
@@ -384,11 +379,8 @@ func testSetup(t *testing.T, tg target) {
 		t.Error("Metadata() didn't return the management key")
 	}
 
-	prompts := 0
-	priv, err := yk.PrivateKey(piv.SlotAuthentication, pub, piv.KeyAuth{PINPrompt: func() (string, error) {
-		prompts++
-		return "testtest", nil
-	}})
+	// Metadata verified the PIN, which is enough for PINPolicyOnce.
+	priv, err := yk.PrivateKey(piv.SlotAuthentication, pub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,11 +400,6 @@ func testSetup(t *testing.T, tg target) {
 			t.Errorf("after %d signatures, the YubiKey was touched %d times", i+1, got)
 		}
 	}
-	// Metadata already verified the PIN on this connection, so PINPolicyOnce
-	// should not prompt again.
-	if prompts != 0 {
-		t.Errorf("PINPrompt called %d times, want 0", prompts)
-	}
 }
 
 func testAlgorithms(t *testing.T, tg target) {
@@ -426,7 +413,7 @@ func testAlgorithms(t *testing.T, tg target) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	priv, err := yk.PrivateKey(piv.SlotSignature, pub, piv.KeyAuth{})
+	priv, err := yk.PrivateKey(piv.SlotSignature, pub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +442,7 @@ func testAlgorithms(t *testing.T, tg target) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	priv, err = yk.PrivateKey(slot, pub, piv.KeyAuth{})
+	priv, err = yk.PrivateKey(slot, pub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +538,7 @@ func testKeepsPIN(t *testing.T, tg target) {
 	if !verified(t, yk) {
 		t.Error("after GenerateKey, the PIN is not verified")
 	}
-	if _, err := yk.PrivateKey(piv.SlotAuthentication, pub, piv.KeyAuth{}); err != nil {
+	if _, err := yk.PrivateKey(piv.SlotAuthentication, pub); err != nil {
 		t.Fatal(err)
 	}
 	if !verified(t, yk) {
@@ -632,7 +619,7 @@ func signer(t *testing.T, yk *piv.YubiKey, slot piv.Slot, pin piv.PINPolicy, tou
 	if err != nil {
 		t.Fatal(err)
 	}
-	priv, err := yk.PrivateKey(slot, pub, piv.KeyAuth{})
+	priv, err := yk.PrivateKey(slot, pub)
 	if err != nil {
 		t.Fatal(err)
 	}

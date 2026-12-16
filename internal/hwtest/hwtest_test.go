@@ -403,9 +403,14 @@ func TestCompare(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Passing a PIN forces PrivateKey to look up the slot's PIN policy,
-		// which sends ATTEST on firmware without GET METADATA.
-		priv, err := yk.PrivateKey(piv.SlotAuthentication, pub, piv.KeyAuth{PIN: piv.DefaultPIN})
+		// PINPolicy sends ATTEST on firmware without GET METADATA.
+		if _, err := yk.PINPolicy(piv.SlotAuthentication); err != nil {
+			t.Fatal(err)
+		}
+		if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+			t.Fatal(err)
+		}
+		priv, err := yk.PrivateKey(piv.SlotAuthentication, pub)
 		if err != nil {
 			t.Fatal(err)
 		}

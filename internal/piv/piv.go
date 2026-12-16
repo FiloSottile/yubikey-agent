@@ -371,12 +371,6 @@ func ykVerifyUV(tx *scTx) error {
 	return nil
 }
 
-func ykLoginNeeded(tx *scTx) bool {
-	cmd := apdu{instruction: insVerify, param2: 0x80}
-	_, err := tx.Transmit(cmd)
-	return err != nil
-}
-
 // PINStatus describes the card's current PIN verification state.
 type PINStatus struct {
 	// Verified reports whether the PIN is currently verified. Note that keys

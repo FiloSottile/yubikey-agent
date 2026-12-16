@@ -396,7 +396,7 @@ func (a *Agent) lookup(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, e
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get the PIN policy: %w", err)
 	}
-	priv, err := a.yk.PrivateKey(piv.SlotAuthentication, pk.(ssh.CryptoPublicKey).CryptoPublicKey(), piv.KeyAuth{})
+	priv, err := a.yk.PrivateKey(piv.SlotAuthentication, pk.(ssh.CryptoPublicKey).CryptoPublicKey())
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to prepare private key: %w", err)
 	}

@@ -158,10 +158,6 @@ const (
 type PINPolicy int
 
 // PIN policies supported by this package.
-//
-// BUG(ericchiang): Caching for PINPolicyOnce isn't supported on YubiKey
-// versions older than 4.3.0 due to issues with verifying if a PIN is needed.
-// If specified, a PIN will be required for every operation.
 const (
 	PINPolicyNever PINPolicy = iota + 1
 	PINPolicyOnce
@@ -170,10 +166,10 @@ const (
 	// verification (YubiKey Bio). The naming convention of these policies aligns
 	// with yubico-piv-tool.
 	//
-	// The library handles biometric verification transparently:
-	//   - MatchOnce: VerifyBiometrics is performed on demand, then the operation
-	//     is retried once.
-	//   - MatchAlways: VerifyBiometrics is performed before every operation.
+	// Callers must invoke VerifyBiometrics explicitly:
+	//   - MatchOnce: retry after VerifyBiometrics if an operation returns
+	//     ErrSecurityStatus.
+	//   - MatchAlways: call VerifyBiometrics before every operation.
 	//
 	// See https://docs.yubico.com/yesdk/users-manual/application-piv/pin-touch-policies.html
 	PINPolicyMatchOnce
@@ -643,91 +639,6 @@ func decodePublic(b []byte, alg Algorithm) (crypto.PublicKey, error) {
 	return pub, nil
 }
 
-// KeyAuth is used to authenticate against the YubiKey on each signing  and
-// decryption request.
-type KeyAuth struct {
-	// PIN, if provided, is a static PIN used to authenticate against the key.
-	// If provided, PINPrompt is ignored.
-	PIN string
-	// PINPrompt can be used to interactively request the PIN from the user. The
-	// method is only called when needed. For example, if a key specifies
-	// PINPolicyOnce, PINPrompt will only be called once per YubiKey struct.
-	PINPrompt func() (pin string, err error)
-
-	// PINPolicy can be used to specify the PIN caching strategy for the slot. If
-	// not provided, this will be inferred from the attestation certificate.
-	//
-	// This field is required on older (<4.3.0) YubiKeys when using PINPrompt,
-	// as well as for keys imported to the card.
-	PINPolicy PINPolicy
-}
-
-func (k KeyAuth) authTx(yk *YubiKey, pp PINPolicy) error {
-	// PINPolicyNever shouldn't require a PIN.
-	if pp == PINPolicyNever {
-		return nil
-	}
-
-	// Match policies use biometric verification (not PIN) and are handled in do().
-	if pp == PINPolicyMatchOnce || pp == PINPolicyMatchAlways {
-		return nil
-	}
-
-	// PINPolicyAlways should always prompt a PIN even if the key says that
-	// login isn't needed.
-	// https://github.com/go-piv/piv-go/issues/49
-	if pp != PINPolicyAlways && !ykLoginNeeded(yk.tx) {
-		return nil
-	}
-
-	pin := k.PIN
-	if pin == "" && k.PINPrompt != nil {
-		p, err := k.PINPrompt()
-		if err != nil {
-			return fmt.Errorf("pin prompt: %v", err)
-		}
-		pin = p
-	}
-	if pin == "" {
-		return fmt.Errorf("pin required but wasn't provided")
-	}
-	return ykLogin(yk.tx, pin)
-}
-
-func (k KeyAuth) do(yk *YubiKey, pp PINPolicy, f func(tx *scTx) ([]byte, error)) ([]byte, error) {
-	const swSecurityStatusNotSatisfied = 0x6982
-
-	if pp == PINPolicyMatchAlways {
-		if err := yk.VerifyBiometrics(); err != nil {
-			return nil, err
-		}
-		return f(yk.tx)
-	}
-
-	if pp == PINPolicyMatchOnce {
-		if err := k.authTx(yk, pp); err != nil {
-			return nil, err
-		}
-		resp, err := f(yk.tx)
-		if err == nil {
-			return resp, nil
-		}
-		var apdu *apduErr
-		if errors.As(err, &apdu) && apdu.Status() == swSecurityStatusNotSatisfied {
-			if err := yk.VerifyBiometrics(); err != nil {
-				return nil, err
-			}
-			return f(yk.tx)
-		}
-		return nil, err
-	}
-
-	if err := k.authTx(yk, pp); err != nil {
-		return nil, err
-	}
-	return f(yk.tx)
-}
-
 // PINPolicy returns the PIN policy for the key in slot. On firmware >= 5.3.0
 // this reads slot metadata; on older firmware it falls back to attestation
 // (which only works for on-card generated keys).
@@ -770,29 +681,19 @@ func (yk *YubiKey) PINPolicy(slot Slot) (PINPolicy, error) {
 
 // PrivateKey returns a [crypto.Signer] backed by the private key in slot.
 // The public key is typically read from the slot's certificate.
-func (yk *YubiKey) PrivateKey(slot Slot, public crypto.PublicKey, auth KeyAuth) (crypto.PrivateKey, error) {
-	pp := PINPolicyNever
-	if _, ok := pinPolicyMap[auth.PINPolicy]; ok {
-		// If the PIN policy is manually specified, trust that value instead of
-		// trying to use the attestation certificate.
-		pp = auth.PINPolicy
-	} else if auth.PIN != "" || auth.PINPrompt != nil {
-		// Attempt to determine the key's PIN policy. This helps inform the
-		// strategy for when to prompt for a PIN.
-		policy, err := yk.PINPolicy(slot)
-		if err != nil {
-			return nil, err
-		}
-		pp = policy
-	}
-
+//
+// The returned signer performs only the private key operation; callers must
+// verify the PIN or biometrics beforehand according to [YubiKey.PINPolicy].
+// Missing authentication or a missed touch returns an error wrapping
+// [ErrSecurityStatus].
+func (yk *YubiKey) PrivateKey(slot Slot, public crypto.PublicKey) (crypto.PrivateKey, error) {
 	switch pub := public.(type) {
 	case *ecdsa.PublicKey:
-		return &ECDSAPrivateKey{yk, slot, pub, auth, pp}, nil
+		return &ECDSAPrivateKey{yk, slot, pub}, nil
 	case ed25519.PublicKey:
-		return &keyEd25519{yk, slot, pub, auth, pp}, nil
+		return &keyEd25519{yk, slot, pub}, nil
 	case *rsa.PublicKey:
-		return &keyRSA{yk, slot, pub, auth, pp}, nil
+		return &keyRSA{yk, slot, pub}, nil
 	default:
 		return nil, fmt.Errorf("unsupported public key type: %T", public)
 	}
@@ -808,8 +709,6 @@ type ECDSAPrivateKey struct {
 	yk   *YubiKey
 	slot Slot
 	pub  *ecdsa.PublicKey
-	auth KeyAuth
-	pp   PINPolicy
 }
 
 // Public returns the public key associated with this private key.
@@ -821,9 +720,7 @@ var _ crypto.Signer = (*ECDSAPrivateKey)(nil)
 
 // Sign implements crypto.Signer.
 func (k *ECDSAPrivateKey) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
-	return k.auth.do(k.yk, k.pp, func(tx *scTx) ([]byte, error) {
-		return ykSignECDSA(tx, k.slot, k.pub, digest)
-	})
+	return ykSignECDSA(k.yk.tx, k.slot, k.pub, digest)
 }
 
 // SharedKey performs a Diffie-Hellman key agreement with the peer
@@ -861,50 +758,47 @@ func (k *ECDSAPrivateKey) ECDH(peer *ecdh.PublicKey) ([]byte, error) {
 		return nil, errMismatchingAlgorithms
 	}
 	msg := peer.Bytes()
-	return k.auth.do(k.yk, k.pp, func(tx *scTx) ([]byte, error) {
-		var alg byte
-		size := k.pub.Params().BitSize
-		switch size {
-		case 256:
-			alg = algECCP256
-		case 384:
-			alg = algECCP384
-		default:
-			return nil, unsupportedCurveError{curve: size}
-		}
+	tx := k.yk.tx
+	var alg byte
+	size := k.pub.Params().BitSize
+	switch size {
+	case 256:
+		alg = algECCP256
+	case 384:
+		alg = algECCP384
+	default:
+		return nil, unsupportedCurveError{curve: size}
+	}
 
-		// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-73-4.pdf#page=118
-		// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-73-4.pdf#page=93
-		cmd := apdu{
-			instruction: insAuthenticate,
-			param1:      alg,
-			param2:      byte(k.slot.Key),
-			data: marshalASN1(0x7c,
-				append([]byte{0x82, 0x00},
-					marshalASN1(0x85, msg)...)),
-		}
-		resp, err := tx.Transmit(cmd)
-		if err != nil {
-			return nil, fmt.Errorf("command failed: %w", err)
-		}
-		sig, _, err := unmarshalASN1(resp, 1, 0x1c) // 0x7c
-		if err != nil {
-			return nil, fmt.Errorf("unmarshal response: %v", err)
-		}
-		rs, _, err := unmarshalASN1(sig, 2, 0x02) // 0x82
-		if err != nil {
-			return nil, fmt.Errorf("unmarshal response signature: %v", err)
-		}
-		return rs, nil
-	})
+	// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-73-4.pdf#page=118
+	// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-73-4.pdf#page=93
+	cmd := apdu{
+		instruction: insAuthenticate,
+		param1:      alg,
+		param2:      byte(k.slot.Key),
+		data: marshalASN1(0x7c,
+			append([]byte{0x82, 0x00},
+				marshalASN1(0x85, msg)...)),
+	}
+	resp, err := tx.Transmit(cmd)
+	if err != nil {
+		return nil, fmt.Errorf("command failed: %w", err)
+	}
+	sig, _, err := unmarshalASN1(resp, 1, 0x1c) // 0x7c
+	if err != nil {
+		return nil, fmt.Errorf("unmarshal response: %v", err)
+	}
+	rs, _, err := unmarshalASN1(sig, 2, 0x02) // 0x82
+	if err != nil {
+		return nil, fmt.Errorf("unmarshal response signature: %v", err)
+	}
+	return rs, nil
 }
 
 type keyEd25519 struct {
 	yk   *YubiKey
 	slot Slot
 	pub  ed25519.PublicKey
-	auth KeyAuth
-	pp   PINPolicy
 }
 
 func (k *keyEd25519) Public() crypto.PublicKey {
@@ -912,17 +806,13 @@ func (k *keyEd25519) Public() crypto.PublicKey {
 }
 
 func (k *keyEd25519) Sign(rand io.Reader, message []byte, opts crypto.SignerOpts) ([]byte, error) {
-	return k.auth.do(k.yk, k.pp, func(tx *scTx) ([]byte, error) {
-		return ykSignEd25519(tx, k.slot, k.pub, message, opts)
-	})
+	return ykSignEd25519(k.yk.tx, k.slot, k.pub, message, opts)
 }
 
 type keyRSA struct {
 	yk   *YubiKey
 	slot Slot
 	pub  *rsa.PublicKey
-	auth KeyAuth
-	pp   PINPolicy
 }
 
 func (k *keyRSA) Public() crypto.PublicKey {
@@ -930,9 +820,7 @@ func (k *keyRSA) Public() crypto.PublicKey {
 }
 
 func (k *keyRSA) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
-	return k.auth.do(k.yk, k.pp, func(tx *scTx) ([]byte, error) {
-		return ykSignRSA(tx, rand, k.slot, k.pub, digest, opts)
-	})
+	return ykSignRSA(k.yk.tx, rand, k.slot, k.pub, digest, opts)
 }
 
 func ykSignECDSA(tx *scTx, slot Slot, pub *ecdsa.PublicKey, digest []byte) ([]byte, error) {
