@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"filippo.io/yubikey-agent/internal/fakeyk"
 	"filippo.io/yubikey-agent/internal/piv"
@@ -265,5 +266,22 @@ func TestUnsupported(t *testing.T) {
 	}
 	if err := c.Lock([]byte("passphrase")); err == nil {
 		t.Error("the agent locked")
+	}
+}
+
+// TestServeConnCloses verifies that serveConn closes its connection when the
+// client disconnects.
+func TestServeConnCloses(t *testing.T) {
+	e := newEnv(t, fakeyk.Firmware571)
+	e.setup("hunter22")
+	conn, closed := e.dial()
+	if _, err := agent.NewClient(conn).List(); err != nil {
+		t.Errorf("List(): %v", err)
+	}
+	conn.Close()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Error("the agent didn't close the connection after the client went away")
 	}
 }
