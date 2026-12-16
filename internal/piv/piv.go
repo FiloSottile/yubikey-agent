@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"slices"
 )
 
 var (
@@ -977,6 +978,108 @@ func (yk *YubiKey) Metadata(pin string) (*Metadata, error) {
 // management key seperately.
 func (yk *YubiKey) SetMetadata(key []byte, m *Metadata) error {
 	return ykSetProtectedMetadata(yk.tx, key, m, yk.rand)
+}
+
+// ManagementKeyStored reports whether YubiKey Manager's pivman data object
+// (0x5FFF00) flags the management key as stored in PIN-protected [Metadata].
+func (yk *YubiKey) ManagementKeyStored() (bool, error) {
+	obj, err := ykGetPivmanData(yk.tx)
+	if err != nil {
+		return false, err
+	}
+	_, stored, err := pivmanSetStored(obj)
+	return stored, err
+}
+
+// SetManagementKeyStored sets the stored-management-key flag in YubiKey
+// Manager's pivman data object (0x5FFF00) while preserving any other entries.
+// If the flag is already set, it returns nil without authenticating or writing.
+func (yk *YubiKey) SetManagementKeyStored(key []byte) error {
+	obj, err := ykGetPivmanData(yk.tx)
+	if err != nil {
+		return err
+	}
+	obj, stored, err := pivmanSetStored(obj)
+	if err != nil || stored {
+		return err
+	}
+	if err := ykAuthenticate(yk.tx, key, yk.rand); err != nil {
+		return fmt.Errorf("authenticating with key: %w", err)
+	}
+	cmd := apdu{
+		instruction: insPutData,
+		param1:      0x3f,
+		param2:      0xff,
+		data:        append(slices.Clone(pivmanDataTagList), marshalASN1(0x53, obj)...),
+	}
+	if _, err := yk.tx.Transmit(cmd); err != nil {
+		return fmt.Errorf("command failed: %w", err)
+	}
+	return nil
+}
+
+// pivmanDataTagList selects the data object 5FFF00, where YubiKey Manager
+// keeps what it knows about the PIN, the PUK and the management key.
+//
+// https://github.com/Yubico/yubikey-manager/blob/5.5.1/ykman/piv.py
+var pivmanDataTagList = []byte{0x5c, 0x03, 0x5f, 0xff, 0x00}
+
+// ykGetPivmanData returns the content of the YubiKey Manager data object, or
+// nil if the card has none.
+func ykGetPivmanData(tx *scTx) ([]byte, error) {
+	cmd := apdu{
+		instruction: insGetData,
+		param1:      0x3f,
+		param2:      0xff,
+		data:        pivmanDataTagList,
+	}
+	resp, err := tx.Transmit(cmd)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("command failed: %w", err)
+	}
+	obj, _, err := unmarshalASN1(resp, 1, 0x13) // tag 0x53
+	if err != nil {
+		return nil, fmt.Errorf("unmarshaling response: %v", err)
+	}
+	return obj, nil
+}
+
+// pivmanSetStored sets bit 0x02 (PIN-protected management key) in the pivman
+// data object 80 { 81 flags, 82 salt, 83 timestamp }, preserving other entries.
+// If the bit is already set, had is true and obj is returned unchanged.
+func pivmanSetStored(obj []byte) (out []byte, had bool, err error) {
+	const flagStored = 0x02
+	var flags byte
+	var others []byte
+	if len(obj) > 0 {
+		var outer asn1.RawValue
+		rest, err := asn1.Unmarshal(obj, &outer)
+		if err != nil || len(rest) > 0 || outer.Class != asn1.ClassContextSpecific || outer.Tag != 0 {
+			return nil, false, errors.New("unexpected content in the YubiKey Manager data object")
+		}
+		for b := outer.Bytes; len(b) > 0; {
+			var v asn1.RawValue
+			if b, err = asn1.Unmarshal(b, &v); err != nil {
+				return nil, false, errors.New("unexpected content in the YubiKey Manager data object")
+			}
+			if v.Class != asn1.ClassContextSpecific || v.Tag != 1 {
+				others = append(others, v.FullBytes...)
+				continue
+			}
+			if len(v.Bytes) != 1 {
+				return nil, false, errors.New("unexpected flags in the YubiKey Manager data object")
+			}
+			flags = v.Bytes[0]
+		}
+	}
+	if flags&flagStored != 0 {
+		return obj, true, nil
+	}
+	content := append([]byte{0x81, 0x01, flags | flagStored}, others...)
+	return marshalASN1(0x80, content), false, nil
 }
 
 // Metadata holds protected metadata. This is primarily used by YubiKey manager

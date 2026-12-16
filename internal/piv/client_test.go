@@ -90,6 +90,7 @@ var clientTests = []struct {
 	{"OpenShared", testOpenShared},
 	{"PINStatus", testPINStatus},
 	{"BlockedPIN", testBlockedPIN},
+	{"ManagementKeyStored", testManagementKeyStored},
 }
 
 // TestClient runs clientTests against every fake firmware profile.
@@ -1167,5 +1168,50 @@ func testBlockedPIN(t *testing.T, tg target) {
 	}
 	if err := yk.VerifyPIN("112233"); err != nil {
 		t.Errorf("VerifyPIN with the PIN set by Unblock: %v", err)
+	}
+}
+
+// testManagementKeyStored verifies ManagementKeyStored, SetManagementKeyStored,
+// and the raw 0x5FFF00 pivman data object format expected by YubiKey Manager.
+func testManagementKeyStored(t *testing.T, tg target) {
+	yk, c := tg.shared(t)
+	if serial, err := yk.Serial(); err != nil || serial != tg.serial {
+		t.Fatalf("Serial() = %d, %v, want %d", serial, err, tg.serial)
+	}
+	if stored, err := yk.ManagementKeyStored(); err != nil || stored {
+		t.Fatalf("on a new YubiKey, ManagementKeyStored() = %v, %v", stored, err)
+	}
+	if err := yk.SetManagementKeyStored(make([]byte, 24)); err == nil {
+		t.Error("SetManagementKeyStored worked with a wrong management key")
+	}
+	key := piv.DefaultManagementKey
+	if err := yk.SetManagementKeyStored(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.SetMetadata(key, &piv.Metadata{ManagementKey: &key}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify the flag and raw object persist across reconnects.
+	yk.Close()
+	yk, c = tg.shared(t)
+	if serial, err := yk.Serial(); err != nil || serial != tg.serial {
+		t.Fatalf("Serial() = %d, %v, want %d", serial, err, tg.serial)
+	}
+	if stored, err := yk.ManagementKeyStored(); err != nil || !stored {
+		t.Errorf("ManagementKeyStored() = %v, %v, want true", stored, err)
+	}
+	getObject := []byte{0x00, 0xcb, 0x3f, 0xff, 0x05, 0x5c, 0x03, 0x5f, 0xff, 0x00}
+	want := []byte{0x53, 0x05, 0x80, 0x03, 0x81, 0x01, 0x02, 0x90, 0x00}
+	if resp, err := c.Transmit(getObject); err != nil || !bytes.Equal(resp, want) {
+		t.Errorf("the YubiKey Manager data object is %x, %v, want %x", resp, err, want)
+	}
+	m, err := yk.Metadata(piv.DefaultPIN)
+	if err != nil || m.ManagementKey == nil || !bytes.Equal(*m.ManagementKey, key) {
+		t.Errorf("Metadata() = %+v, %v, want the management key", m, err)
+	}
+	// Setting an already-set flag is a no-op and does not authenticate.
+	if err := yk.SetManagementKeyStored(nil); err != nil {
+		t.Errorf("SetManagementKeyStored with the mark set: %v", err)
 	}
 }
