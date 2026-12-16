@@ -119,9 +119,23 @@ type YubiKey struct {
 	version *version
 }
 
-// Close releases the connection to the smart card.
+// Close disconnects from the smart card with [LeaveCard], preserving card
+// state (including PIN verification on YubiKey 5 until the card powers down).
 func (yk *YubiKey) Close() error {
-	return yk.conn.Close(LeaveCard)
+	return yk.CloseWith(LeaveCard)
+}
+
+// CloseWith ends the active transaction and disconnects from the smart card
+// with the given [Disposition]. Passing [ResetCard] or [UnpowerCard] clears
+// PIN verification and other volatile session state.
+func (yk *YubiKey) CloseWith(d Disposition) error {
+	// End the transaction first because macOS PC/SC ignores Close dispositions
+	// while a transaction is still active.
+	endErr := yk.conn.End()
+	if err := yk.conn.Close(d); err != nil {
+		return err
+	}
+	return endErr
 }
 
 // Open connects to a YubiKey smart card.

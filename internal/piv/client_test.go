@@ -86,6 +86,7 @@ var clientTests = []struct {
 	{"OtherApplication", testOtherApplication},
 	{"TouchCached", testTouchCached},
 	{"Idle", testIdle},
+	{"CloseWith", testCloseWith},
 }
 
 // TestClient runs clientTests against every fake firmware profile.
@@ -990,5 +991,27 @@ func testIdle(t *testing.T, tg target) {
 	tg.sleep(10 * time.Second)
 	if verified(t, tg.connect(t)) {
 		t.Error("the PIN is verified 10 s after the last connection closed")
+	}
+}
+
+// testCloseWith verifies that CloseWith(ResetCard) clears PIN verification and
+// leaves the card usable by subsequent connections.
+func testCloseWith(t *testing.T, tg target) {
+	yk := tg.open(t)
+	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	if !verified(t, yk) {
+		t.Fatal("the PIN is not verified after VerifyPIN")
+	}
+	if err := yk.CloseWith(piv.ResetCard); err != nil {
+		t.Fatal(err)
+	}
+	yk = tg.open(t)
+	if verified(t, yk) {
+		t.Error("the PIN is verified after a close with a reset")
+	}
+	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Errorf("VerifyPIN after a close with a reset: %v", err)
 	}
 }
