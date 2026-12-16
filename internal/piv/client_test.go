@@ -89,6 +89,7 @@ var clientTests = []struct {
 	{"CloseWith", testCloseWith},
 	{"OpenShared", testOpenShared},
 	{"PINStatus", testPINStatus},
+	{"BlockedPIN", testBlockedPIN},
 }
 
 // TestClient runs clientTests against every fake firmware profile.
@@ -1134,5 +1135,37 @@ func testPINStatus(t *testing.T, tg target) {
 	want("after selecting PIV again", piv.PINStatus{Retries: 3})
 	if err := yk.End(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// testBlockedPIN verifies PIN retry countdown, blocking after 3 wrong PINs,
+// and unblocking with the PUK.
+func testBlockedPIN(t *testing.T, tg target) {
+	yk := tg.open(t)
+	for left := 2; left >= 0; left-- {
+		var wrong piv.AuthErr
+		if err := yk.VerifyPIN("654321"); !errors.As(err, &wrong) || wrong.Retries != left {
+			t.Fatalf("VerifyPIN with a wrong PIN: %v, want %d tries left", err, left)
+		}
+		if st, err := yk.PINStatus(); err != nil || st != (piv.PINStatus{Retries: left}) {
+			t.Errorf("PINStatus() = %+v, %v, want %d tries left", st, err, left)
+		}
+	}
+	var blocked piv.AuthErr
+	if err := yk.VerifyPIN(piv.DefaultPIN); !errors.As(err, &blocked) || blocked.Retries != 0 {
+		t.Errorf("VerifyPIN with the right PIN while blocked: %v, want no tries left", err)
+	}
+	if st, err := yk.PINStatus(); err != nil || st != (piv.PINStatus{}) {
+		t.Errorf("PINStatus() of a blocked PIN = %+v, %v", st, err)
+	}
+
+	if err := yk.Unblock(piv.DefaultPUK, "112233"); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := yk.PINStatus(); err != nil || st != (piv.PINStatus{Retries: 3}) {
+		t.Errorf("after Unblock, PINStatus() = %+v, %v, want 3 tries left", st, err)
+	}
+	if err := yk.VerifyPIN("112233"); err != nil {
+		t.Errorf("VerifyPIN with the PIN set by Unblock: %v", err)
 	}
 }
