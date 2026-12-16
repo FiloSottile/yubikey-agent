@@ -56,6 +56,7 @@ type env struct {
 	logs     bytes.Buffer
 	pin      string   // PIN configured during setup
 	answers  []string // queued responses for upcoming PIN prompts
+	onPrompt func()   // called while a PIN prompt is open
 	prompted []int
 	notified []string
 }
@@ -113,7 +114,7 @@ func (e *env) metadata() bool {
 // another PIV tool. Requires the default management key and a closed agent.
 func (e *env) otherProgramKey() crypto.PublicKey {
 	e.t.Helper()
-	yk, err := openYK(&e.agent.client)
+	yk, err := openYK(&e.agent.client, piv.Exclusive)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -129,12 +130,19 @@ func (e *env) otherProgramKey() crypto.PublicKey {
 	return pub
 }
 
+// duringPrompt registers f to run inside each PIN prompt before answering.
+func (e *env) duringPrompt(f func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onPrompt = f
+}
+
 // provision generates a P-256 key in slot 9a with the given policies and a
 // certificate, keeping the default PIN as the prompt response. Requires a
 // closed agent.
 func (e *env) provision(pin piv.PINPolicy, touch piv.TouchPolicy) ssh.PublicKey {
 	e.t.Helper()
-	yk, err := openYK(&e.agent.client)
+	yk, err := openYK(&e.agent.client, piv.Exclusive)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -164,6 +172,27 @@ func (e *env) provision(pin piv.PINPolicy, touch piv.TouchPolicy) ssh.PublicKey 
 	return key
 }
 
+func (e *env) reader() string {
+	e.t.Helper()
+	readers, err := e.agent.client.Cards()
+	if err != nil || len(readers) != 1 {
+		e.t.Fatalf("Cards() = %v, %v, want one reader", readers, err)
+	}
+	return readers[0]
+}
+
+// otherProgram opens a shared connection to the YubiKey, simulating a
+// concurrent tool such as ykman or age-plugin-yubikey.
+func (e *env) otherProgram() *piv.YubiKey {
+	e.t.Helper()
+	yk, err := e.agent.client.OpenShared(e.reader())
+	if err != nil {
+		e.t.Fatalf("another program can't open the YubiKey: %v", err)
+	}
+	e.t.Cleanup(func() { yk.Close() })
+	return yk
+}
+
 // prompt implements Agent.prompt for the test harness.
 func (e *env) prompt(serial uint32, retries int) (string, error) {
 	e.mu.Lock()
@@ -172,6 +201,11 @@ func (e *env) prompt(serial uint32, retries int) (string, error) {
 		e.t.Errorf("the PIN prompt is for YubiKey #%d, want #%d", serial, testSerial)
 	}
 	e.prompted = append(e.prompted, retries)
+	if f := e.onPrompt; f != nil {
+		e.mu.Unlock()
+		f()
+		e.mu.Lock()
+	}
 	answer := e.pin
 	if len(e.answers) > 0 {
 		answer, e.answers = e.answers[0], e.answers[1:]
@@ -235,7 +269,7 @@ func (e *env) setup(pin string) []ssh.PublicKey {
 // returning the captured stdout and any error.
 func (e *env) runSetup(pin, repeat string) (output string, err error) {
 	e.t.Helper()
-	yk, err := openYK(&e.agent.client)
+	yk, err := openYK(&e.agent.client, piv.Exclusive)
 	if err != nil {
 		e.t.Fatalf("setup can't open the YubiKey: %v", err)
 	}
@@ -257,7 +291,7 @@ func (e *env) runSetup(pin, repeat string) (output string, err error) {
 // runReset executes runReset with answer as the confirmation input.
 func (e *env) runReset(answer string) error {
 	e.t.Helper()
-	yk, err := openYK(&e.agent.client)
+	yk, err := openYK(&e.agent.client, piv.Exclusive)
 	if err != nil {
 		e.t.Fatalf("reset can't open the YubiKey: %v", err)
 	}

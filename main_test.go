@@ -434,6 +434,126 @@ func TestPINPolicy(t *testing.T) {
 	})
 }
 
+// TestOtherProgram verifies that another program can share the YubiKey with
+// the agent and reuse PIN verification across both connections.
+func TestOtherProgram(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.setup("hunter22")[0]
+		e.keys()
+		other := e.otherProgram()
+		if err := other.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := other.Certificate(piv.SlotAuthentication); err != nil {
+			t.Errorf("the other program can't read the certificate: %v", err)
+		}
+		if err := other.VerifyPIN("hunter22"); err != nil {
+			t.Fatal(err)
+		}
+		if err := other.End(); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := e.sign(key); err != nil {
+			t.Fatalf("signature after the other program verified the PIN: %v", err)
+		}
+		if got := e.prompts(); len(got) != 0 {
+			t.Errorf("the user was asked for the PIN %d times after typing it in the other program", len(got))
+		}
+		if st, err := other.PINStatus(); err != nil || !st.Verified {
+			t.Errorf("after a signature, the other program has PINStatus() = %+v, %v", st, err)
+		}
+	})
+}
+
+// TestOtherApplication verifies that the agent re-selects PIV and re-prompts
+// for the PIN after another program switches applets.
+func TestOtherApplication(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.setup("hunter22")[0]
+		if err := e.sign(key); err != nil {
+			t.Fatal(err)
+		}
+		c, err := e.agent.client.Backend.Connect(e.reader(), piv.Shared)
+		if err != nil {
+			t.Fatalf("another program can't open the YubiKey: %v", err)
+		}
+		defer c.Close(piv.LeaveCard)
+		selectOpenPGP := []byte{0x00, 0xa4, 0x04, 0x00, 0x06, 0xd2, 0x76, 0x00, 0x01, 0x24, 0x01}
+		if resp, err := c.Transmit(selectOpenPGP); err != nil || !bytes.Equal(resp, []byte{0x90, 0x00}) {
+			t.Fatalf("selecting the OpenPGP application: %x, %v", resp, err)
+		}
+
+		if listed := e.keys(); !sameKeys(listed, []ssh.PublicKey{key}) {
+			t.Errorf("after another application was selected the agent lists %v", listed)
+		}
+		if err := e.sign(key); err != nil {
+			t.Fatalf("signature after another application was selected: %v", err)
+		}
+		if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
+			t.Errorf("the PIN prompts were %v, want one before and one after", got)
+		}
+	})
+}
+
+// TestCardReset verifies that the agent reconnects and re-prompts for the PIN
+// after another program resets the card.
+func TestCardReset(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.setup("hunter22")[0]
+		if err := e.sign(key); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.otherProgram().CloseWith(piv.ResetCard); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.sign(key); err != nil {
+			t.Fatalf("signature after another program reset the card: %v", err)
+		}
+		if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
+			t.Errorf("the PIN prompts were %v, want one before and one after", got)
+		}
+	})
+}
+
+// TestPromptReleasesCard verifies that the agent ends its transaction while
+// prompting for the PIN so other programs are not blocked.
+func TestPromptReleasesCard(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.setup("hunter22")[0]
+		e.keys()
+		other := e.otherProgram()
+		used := false
+		e.duringPrompt(func() {
+			done := make(chan error, 1)
+			go func() {
+				if err := other.Begin(); err != nil {
+					done <- err
+					return
+				}
+				_, err := other.Certificate(piv.SlotAuthentication)
+				other.End()
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("the other program during the PIN prompt: %v", err)
+				}
+				used = true
+			case <-time.After(2 * time.Second):
+				t.Error("the other program has to wait for the PIN prompt")
+			}
+		})
+		if err := e.sign(key); err != nil {
+			t.Fatalf("signature: %v", err)
+		}
+		if !used {
+			t.Error("the other program didn't get to use the YubiKey during the PIN prompt")
+		}
+	})
+}
+
 // TestUnsupported verifies that Add, Remove, and Lock are rejected.
 func TestUnsupported(t *testing.T) {
 	e := newEnv(t, fakeyk.Firmware571)

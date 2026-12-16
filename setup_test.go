@@ -101,7 +101,7 @@ func TestSetupKeyNoCertificate(t *testing.T) {
 			t.Errorf("setup asked for a PIN before it refused:\n%s", out)
 		}
 
-		yk, err := openYK(&e.agent.client)
+		yk, err := openYK(&e.agent.client, piv.Exclusive)
 		if err != nil {
 			t.Fatal(err)
 		}

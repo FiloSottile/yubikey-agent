@@ -8,7 +8,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
@@ -136,14 +135,12 @@ type Agent struct {
 	// notifications via showNotification.
 	notify func(message string)
 
-	mu     sync.Mutex
+	mu sync.Mutex // serializes SSH client requests
+	// yk is a shared connection kept open between requests so the card stays
+	// powered and PIN verification persists. Transactions are held only for
+	// the duration of each request via begin/End.
 	yk     *piv.YubiKey
 	serial uint32
-
-	// touchNotification is armed by Sign to show a notification if waiting for
-	// more than a few seconds for the touch operation. It is paused and reset
-	// by getPIN so it won't fire while waiting for the PIN.
-	touchNotification *time.Timer
 }
 
 var _ agent.ExtendedAgent = &Agent{}
@@ -155,44 +152,67 @@ func (a *Agent) serveConn(c net.Conn) {
 	}
 }
 
-func healthy(yk *piv.YubiKey) bool {
-	// We can't use Serial because it locks the session on older firmwares, and
-	// can't use Retries because it fails when the session is unlocked.
-	return yk.Ping() == nil
-}
-
-func (a *Agent) ensureYK() error {
-	if a.yk == nil || !healthy(a.yk) {
-		if a.yk != nil {
-			log.Println("Reconnecting to the YubiKey...")
-			a.yk.Close()
-		} else {
-			log.Println("Connecting to the YubiKey...")
+// begin opens or reconnects to the YubiKey as needed, starts a transaction,
+// and returns the current PIN status. Callers must call a.yk.End and avoid
+// blocking on user input (other than card touch) while holding the transaction.
+func (a *Agent) begin() (piv.PINStatus, error) {
+	if a.yk != nil {
+		st, err := beginYK(a.yk)
+		if err == nil {
+			return st, nil
 		}
-		yk, err := a.connectToYK()
-		if err != nil {
-			return err
-		}
-		a.yk = yk
+		log.Printf("Reconnecting to the YubiKey: %v", err)
+		a.yk.Close()
+		a.yk = nil
+	} else {
+		log.Println("Connecting to the YubiKey...")
 	}
-	return nil
-}
-
-func (a *Agent) connectToYK() (*piv.YubiKey, error) {
-	yk, err := openYK(&a.client)
+	yk, err := openYK(&a.client, piv.Shared)
 	if err != nil {
-		return nil, err
+		return piv.PINStatus{}, err
+	}
+	st, err := beginYK(yk)
+	if err != nil {
+		yk.Close()
+		return piv.PINStatus{}, err
 	}
 	// Cache the serial number locally because requesting it on older firmwares
 	// requires switching application, which drops the PIN cache.
-	a.serial, _ = yk.Serial()
-	return yk, nil
+	if a.serial, err = yk.Serial(); err == nil {
+		st, err = yk.PINStatus()
+	}
+	if err != nil {
+		yk.Close()
+		return piv.PINStatus{}, err
+	}
+	a.yk = yk
+	return st, nil
+}
+
+// beginYK starts a transaction and checks PIN status. If another process
+// switched applets, it re-selects PIV; otherwise it avoids re-selecting PIV
+// because that clears PIN verification on YubiKey 4.
+func beginYK(yk *piv.YubiKey) (piv.PINStatus, error) {
+	if err := yk.Begin(); err != nil {
+		return piv.PINStatus{}, err
+	}
+	st, err := yk.PINStatus()
+	if errors.Is(err, piv.ErrNotSelected) {
+		if err = yk.Select(); err == nil {
+			st, err = yk.PINStatus()
+		}
+	}
+	if err != nil {
+		yk.End()
+		return piv.PINStatus{}, err
+	}
+	return st, nil
 }
 
 // errNoYubiKey is returned when no smart card readers are present.
 var errNoYubiKey = errors.New("no YubiKey detected")
 
-func openYK(client *piv.Client) (yk *piv.YubiKey, err error) {
+func openYK(client *piv.Client, mode piv.ShareMode) (yk *piv.YubiKey, err error) {
 	cards, err := client.Cards()
 	if err != nil {
 		return nil, err
@@ -203,7 +223,11 @@ func openYK(client *piv.Client) (yk *piv.YubiKey, err error) {
 	// TODO: support multiple YubiKeys. For now, select the first one that opens
 	// successfully, to skip any internal unused smart card readers.
 	for _, card := range cards {
-		yk, err = client.Open(card)
+		if mode == piv.Shared {
+			yk, err = client.OpenShared(card)
+		} else {
+			yk, err = client.Open(card)
+		}
 		if err == nil {
 			return
 		}
@@ -215,7 +239,7 @@ func (a *Agent) Close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.yk != nil {
-		log.Println("Received HUP, dropping YubiKey transaction...")
+		log.Println("Received HUP, dropping YubiKey connection...")
 		// Reset the card so YubiKey 5 clears PIN verification instead of
 		// keeping it cached for the next connection.
 		err := a.yk.CloseWith(piv.ResetCard)
@@ -225,15 +249,11 @@ func (a *Agent) Close() error {
 	return nil
 }
 
-func (a *Agent) getPIN() (string, error) {
-	if a.touchNotification != nil && a.touchNotification.Stop() {
-		defer a.touchNotification.Reset(5 * time.Second)
-	}
-	r, _ := a.yk.Retries()
+func (a *Agent) getPIN(retries int) (string, error) {
 	if a.prompt != nil {
-		return a.prompt(a.serial, r)
+		return a.prompt(a.serial, retries)
 	}
-	return getPIN(a.serial, r)
+	return getPIN(a.serial, retries)
 }
 
 // List returns the SSH public key stored on the YubiKey.
@@ -245,15 +265,35 @@ func (a *Agent) getPIN() (string, error) {
 func (a *Agent) List() ([]*agent.Key, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := a.ensureYK(); errors.Is(err, errNoYubiKey) {
-		log.Println("No YubiKey detected.")
+	pk, err := a.list(true)
+	if pk == nil || err != nil {
+		return nil, err
+	}
+	return []*agent.Key{{
+		Format:  pk.Type(),
+		Blob:    pk.Marshal(),
+		Comment: fmt.Sprintf("YubiKey #%d PIV Slot 9a", a.serial),
+	}}, nil
+}
+
+// list returns the YubiKey's SSH public key, or nil if no usable key is found.
+// When explain is true, it logs the reason no key is available.
+func (a *Agent) list(explain bool) (ssh.PublicKey, error) {
+	if _, err := a.begin(); errors.Is(err, errNoYubiKey) {
+		if explain {
+			log.Println("No YubiKey detected.")
+		}
 		return nil, nil
 	} else if err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
+	defer a.yk.End()
 
 	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
 	if errors.Is(err, piv.ErrNotFound) {
+		if !explain {
+			return nil, nil
+		}
 		switch hasKey, known := slotHasKey(a.yk, piv.SlotAuthentication); {
 		case hasKey:
 			log.Println("Slot 9a of the YubiKey has a key with no certificate, so yubikey-agent can't use it.")
@@ -264,14 +304,7 @@ func (a *Agent) List() ([]*agent.Key, error) {
 		}
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	return []*agent.Key{{
-		Format:  pk.Type(),
-		Blob:    pk.Marshal(),
-		Comment: fmt.Sprintf("YubiKey #%d PIV Slot 9a", a.serial),
-	}}, nil
+	return pk, err
 }
 
 // slotHasKey reports whether slot holds a key (even without a certificate).
@@ -305,39 +338,73 @@ func getPublicKey(yk *piv.YubiKey, slot piv.Slot) (ssh.PublicKey, error) {
 	return pk, nil
 }
 
+// Signers returns a signer for the YubiKey's key that delegates signing back
+// through the Agent.
 func (a *Agent) Signers() ([]ssh.Signer, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := a.ensureYK(); errors.Is(err, errNoYubiKey) {
-		return nil, nil
-	} else if err != nil {
-		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
-	}
-
-	return a.signers()
-}
-
-func (a *Agent) signers() ([]ssh.Signer, error) {
-	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
-	if errors.Is(err, piv.ErrNotFound) {
-		return nil, nil
-	}
-	if err != nil {
+	pk, err := a.list(false)
+	if pk == nil || err != nil {
 		return nil, err
 	}
-	priv, err := a.yk.PrivateKey(
-		piv.SlotAuthentication,
-		pk.(ssh.CryptoPublicKey).CryptoPublicKey(),
-		piv.KeyAuth{PINPrompt: a.getPIN},
-	)
+	return []ssh.Signer{&signer{a, pk}}, nil
+}
+
+type signer struct {
+	a   *Agent
+	key ssh.PublicKey
+}
+
+var _ ssh.AlgorithmSigner = &signer{}
+
+func (s *signer) PublicKey() ssh.PublicKey { return s.key }
+
+func (s *signer) Sign(_ io.Reader, data []byte) (*ssh.Signature, error) {
+	return s.a.Sign(s.key, data)
+}
+
+func (s *signer) SignWithAlgorithm(_ io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
+	var flags agent.SignatureFlags
+	switch {
+	case algorithm == "" || algorithm == s.key.Type():
+	case s.key.Type() == ssh.KeyAlgoRSA && algorithm == ssh.KeyAlgoRSASHA256:
+		flags = agent.SignatureFlagRsaSha256
+	case s.key.Type() == ssh.KeyAlgoRSA && algorithm == ssh.KeyAlgoRSASHA512:
+		flags = agent.SignatureFlagRsaSha512
+	default:
+		return nil, fmt.Errorf("unsupported signature algorithm %q for a key of type %s", algorithm, s.key.Type())
+	}
+	return s.a.SignWithFlags(s.key, data, flags)
+}
+
+var errNoMatch = errors.New("no private keys match the requested public key")
+
+// lookup resolves key to a card signer and its PIN policy within an active
+// transaction.
+func (a *Agent) lookup(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, error) {
+	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
+	if errors.Is(err, piv.ErrNotFound) {
+		return nil, 0, errNoMatch
+	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to prepare private key: %w", err)
+		return nil, 0, err
+	}
+	if !bytes.Equal(pk.Marshal(), key.Marshal()) {
+		return nil, 0, errNoMatch
+	}
+	policy, err := a.yk.PINPolicy(piv.SlotAuthentication)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to get the PIN policy: %w", err)
+	}
+	priv, err := a.yk.PrivateKey(piv.SlotAuthentication, pk.(ssh.CryptoPublicKey).CryptoPublicKey(), piv.KeyAuth{})
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to prepare private key: %w", err)
 	}
 	s, err := ssh.NewSignerFromKey(priv)
 	if err != nil {
-		return nil, fmt.Errorf("failed to prepare signer: %w", err)
+		return nil, 0, fmt.Errorf("failed to prepare signer: %w", err)
 	}
-	return []ssh.Signer{s}, nil
+	return s.(ssh.AlgorithmSigner), policy, nil
 }
 
 func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
@@ -347,29 +414,59 @@ func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := a.ensureYK(); err != nil {
+	st, err := a.begin()
+	if err != nil {
 		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
-
-	signers, err := a.signers()
+	s, policy, err := a.lookup(key)
 	if err != nil {
+		a.yk.End()
 		return nil, err
 	}
-	for _, s := range signers {
-		if !bytes.Equal(s.PublicKey().Marshal(), key.Marshal()) {
-			continue
-		}
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		// Capture timer locally so the goroutine never races with or stops the
-		// next signature's timer after SignWithFlags returns.
+	// Verify the PIN before attempting to sign: hardware checks touch before
+	// PIN and returns the same 6982 status if either is missing.
+	if policy == piv.PINPolicyAlways || policy == piv.PINPolicyOnce && !st.Verified {
+		// Release the transaction while waiting for user input so other
+		// processes can use the YubiKey.
+		a.yk.End()
+		pin, err := a.getPIN(st.Retries)
+		if err != nil {
+			return nil, fmt.Errorf("pin prompt: %v", err)
+		}
+		if _, err := a.begin(); err != nil {
+			return nil, fmt.Errorf("could not reach YubiKey: %w", err)
+		}
+		// Re-lookup after re-acquiring the transaction in case card state
+		// changed during the prompt. Send VerifyPIN last, immediately before
+		// signing, as required by YubiKey 4 for PINPolicyAlways.
+		if s, policy, err = a.lookup(key); err != nil {
+			a.yk.End()
+			return nil, err
+		}
+		if err := a.yk.VerifyPIN(pin); err != nil {
+			a.yk.End()
+			return nil, err
+		}
+	}
+	defer a.yk.End()
+
+	alg := key.Type()
+	switch {
+	case alg == ssh.KeyAlgoRSA && flags&agent.SignatureFlagRsaSha256 != 0:
+		alg = ssh.KeyAlgoRSASHA256
+	case alg == ssh.KeyAlgoRSA && flags&agent.SignatureFlagRsaSha512 != 0:
+		alg = ssh.KeyAlgoRSASHA512
+	}
+	sign := func() (*ssh.Signature, error) {
+		// Notify the user if signing blocks long enough to indicate a touch prompt.
+		done := make(chan struct{})
+		defer close(done)
 		timer := time.NewTimer(5 * time.Second)
-		a.touchNotification = timer
 		go func() {
 			select {
 			case <-timer.C:
-			case <-ctx.Done():
+			case <-done:
 				timer.Stop()
 				return
 			}
@@ -379,18 +476,29 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 			}
 			showNotification("Waiting for YubiKey touch...")
 		}()
-
-		alg := key.Type()
-		switch {
-		case alg == ssh.KeyAlgoRSA && flags&agent.SignatureFlagRsaSha256 != 0:
-			alg = ssh.SigAlgoRSASHA2256
-		case alg == ssh.KeyAlgoRSA && flags&agent.SignatureFlagRsaSha512 != 0:
-			alg = ssh.SigAlgoRSASHA2512
-		}
-		// TODO: maybe retry if the PIN is not correct?
-		return s.(ssh.AlgorithmSigner).SignWithAlgorithm(rand.Reader, data, alg)
+		return s.SignWithAlgorithm(rand.Reader, data, alg)
 	}
-	return nil, fmt.Errorf("no private keys match the requested public key")
+
+	// YubiKey Bio uses biometric verification instead of a PIN; for
+	// PINPolicyMatchOnce, verify on demand if signing returns ErrSecurityStatus.
+	if policy == piv.PINPolicyMatchAlways {
+		if err := a.yk.VerifyBiometrics(); err != nil {
+			return nil, err
+		}
+	}
+	sig, err := sign()
+	if policy == piv.PINPolicyMatchOnce && errors.Is(err, piv.ErrSecurityStatus) {
+		if err := a.yk.VerifyBiometrics(); err != nil {
+			return nil, err
+		}
+		sig, err = sign()
+	}
+	if errors.Is(err, piv.ErrSecurityStatus) {
+		if st, serr := a.yk.PINStatus(); serr == nil && st.Verified {
+			return nil, fmt.Errorf("the YubiKey was not touched in time: %w", err)
+		}
+	}
+	return sig, err
 }
 
 func showNotification(message string) {
