@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -149,33 +150,9 @@ func runSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) er
 		return fmt.Errorf("Failed to generate key: %w", err)
 	}
 
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	cert, err := newCertificate(pub)
 	if err != nil {
-		return fmt.Errorf("Failed to generate parent key: %w", err)
-	}
-	parent := &x509.Certificate{
-		Subject: pkix.Name{
-			Organization:       []string{"yubikey-agent"},
-			OrganizationalUnit: []string{Version},
-		},
-		PublicKey: priv.Public(),
-	}
-	template := &x509.Certificate{
-		Subject: pkix.Name{
-			CommonName: "SSH key",
-		},
-		NotAfter:     time.Now().AddDate(42, 0, 0),
-		NotBefore:    time.Now(),
-		SerialNumber: randomSerialNumber(),
-		KeyUsage:     x509.KeyUsageKeyAgreement | x509.KeyUsageDigitalSignature,
-	}
-	certBytes, err := x509.CreateCertificate(rand.Reader, template, parent, pub, priv)
-	if err != nil {
-		return fmt.Errorf("Failed to generate certificate: %w", err)
-	}
-	cert, err := x509.ParseCertificate(certBytes)
-	if err != nil {
-		return fmt.Errorf("Failed to parse certificate: %w", err)
+		return err
 	}
 	if err := yk.SetCertificate(key, piv.SlotAuthentication, cert); err != nil {
 		return fmt.Errorf("Failed to store certificate: %w", err)
@@ -198,6 +175,40 @@ func runSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) er
 	fmt.Fprintln(out, "")
 	fmt.Fprintln(out, "💭 Remember: everything breaks, have a backup plan for when this YubiKey does.")
 	return nil
+}
+
+// newCertificate creates a certificate holding pub, signed by a throwaway key,
+// so the agent can read the slot's public key from the YubiKey.
+func newCertificate(pub crypto.PublicKey) (*x509.Certificate, error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to generate parent key: %w", err)
+	}
+	parent := &x509.Certificate{
+		Subject: pkix.Name{
+			Organization:       []string{"yubikey-agent"},
+			OrganizationalUnit: []string{Version},
+		},
+		PublicKey: priv.Public(),
+	}
+	template := &x509.Certificate{
+		Subject: pkix.Name{
+			CommonName: "SSH key",
+		},
+		NotAfter:     time.Now().AddDate(42, 0, 0),
+		NotBefore:    time.Now(),
+		SerialNumber: randomSerialNumber(),
+		KeyUsage:     x509.KeyUsageKeyAgreement | x509.KeyUsageDigitalSignature,
+	}
+	certBytes, err := x509.CreateCertificate(rand.Reader, template, parent, pub, priv)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to generate certificate: %w", err)
+	}
+	cert, err := x509.ParseCertificate(certBytes)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to parse certificate: %w", err)
+	}
+	return cert, nil
 }
 
 func randomSerialNumber() *big.Int {

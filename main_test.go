@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -296,6 +297,67 @@ func TestReplug(t *testing.T) {
 	})
 }
 
+// staleBackend simulates a PC/SC handle becoming stale: calling expire causes
+// all previously opened connections to fail subsequent Transmit calls.
+type staleBackend struct {
+	piv.Backend
+	mu    sync.Mutex
+	conns []*staleConn
+}
+
+type staleConn struct {
+	piv.Conn
+	stale atomic.Bool
+}
+
+func (b *staleBackend) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
+	c, err := b.Backend.Connect(reader, mode)
+	if err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	sc := &staleConn{Conn: c}
+	b.conns = append(b.conns, sc)
+	return sc, nil
+}
+
+func (b *staleBackend) expire() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, c := range b.conns {
+		c.stale.Store(true)
+	}
+}
+
+func (c *staleConn) Transmit(req []byte) ([]byte, error) {
+	if c.stale.Load() {
+		return nil, errors.New("the connection is stale")
+	}
+	return c.Conn.Transmit(req)
+}
+
+// TestStaleConnection verifies that the agent reconnects when an existing
+// PC/SC connection fails.
+func TestStaleConnection(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		keys := e.setup("hunter22")
+		b := &staleBackend{Backend: e.agent.client.Backend}
+		e.agent.client.Backend = b
+		if err := e.sign(keys[0]); err != nil {
+			t.Fatal(err)
+		}
+		b.expire()
+		if listed := e.keys(); !sameKeys(listed, keys) {
+			t.Errorf("with a stale connection the agent lists %v, want %v", listed, keys)
+		}
+		b.expire()
+		if err := e.sign(keys[0]); err != nil {
+			t.Fatalf("signature with a stale connection: %v", err)
+		}
+	})
+}
+
 // TestForget verifies that RemoveAll ("ssh-add -D") clears PIN verification so
 // the next signature prompts for the PIN again.
 func TestForget(t *testing.T) {
@@ -338,6 +400,36 @@ func TestConcurrent(t *testing.T) {
 		}
 		if got := e.card.Touches(); got != 8 {
 			t.Errorf("the YubiKey was touched %d times for 8 signatures", got)
+		}
+	})
+}
+
+// TestPINPolicy verifies that the agent honors non-default PIN policies
+// (no prompts for PINPolicyNever, one prompt per signature for PINPolicyAlways).
+func TestPINPolicy(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.provision(piv.PINPolicyNever, piv.TouchPolicyNever)
+		for i := range 2 {
+			if err := e.sign(key); err != nil {
+				t.Fatalf("PIN policy never, signature %d: %v", i+1, err)
+			}
+		}
+		if got := e.prompts(); len(got) != 0 {
+			t.Errorf("PIN policy never: the user was asked for the PIN %d times", len(got))
+		}
+		e.agent.Close()
+
+		key = e.provision(piv.PINPolicyAlways, piv.TouchPolicyNever)
+		for i := range 2 {
+			if err := e.sign(key); err != nil {
+				t.Fatalf("PIN policy always, signature %d: %v", i+1, err)
+			}
+		}
+		if got := e.prompts(); len(got) != 2 {
+			t.Errorf("PIN policy always: the user was asked for the PIN %d times, want once per signature", len(got))
+		}
+		if got := e.card.Touches(); got != 0 {
+			t.Errorf("the YubiKey was touched %d times for keys that need no touch", got)
 		}
 	})
 }

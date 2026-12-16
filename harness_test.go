@@ -129,6 +129,41 @@ func (e *env) otherProgramKey() crypto.PublicKey {
 	return pub
 }
 
+// provision generates a P-256 key in slot 9a with the given policies and a
+// certificate, keeping the default PIN as the prompt response. Requires a
+// closed agent.
+func (e *env) provision(pin piv.PINPolicy, touch piv.TouchPolicy) ssh.PublicKey {
+	e.t.Helper()
+	yk, err := openYK(&e.agent.client)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer yk.Close()
+	pub, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, piv.Key{
+		Algorithm:   piv.AlgorithmEC256,
+		PINPolicy:   pin,
+		TouchPolicy: touch,
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	cert, err := newCertificate(pub)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := yk.SetCertificate(piv.DefaultManagementKey, piv.SlotAuthentication, cert); err != nil {
+		e.t.Fatal(err)
+	}
+	key, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pin = piv.DefaultPIN
+	return key
+}
+
 // prompt implements Agent.prompt for the test harness.
 func (e *env) prompt(serial uint32, retries int) (string, error) {
 	e.mu.Lock()
