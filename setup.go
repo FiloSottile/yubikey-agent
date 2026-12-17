@@ -24,7 +24,7 @@ import (
 	"time"
 
 	"filippo.io/yubikey-agent/internal/piv"
-	"golang.org/x/crypto/ssh"
+	"filippo.io/yubikey-agent/internal/ssh"
 )
 
 // Version can be set at link time to override debug.BuildInfo.Main.Version,

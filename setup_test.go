@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"filippo.io/yubikey-agent/internal/piv"
-	"golang.org/x/crypto/ssh"
+	"filippo.io/yubikey-agent/internal/ssh"
 )
 
 // TestSetupAgain verifies that re-running setup on a configured YubiKey prints

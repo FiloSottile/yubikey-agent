@@ -20,7 +20,7 @@ import (
 
 	"filippo.io/yubikey-agent/internal/fakeyk"
 	"filippo.io/yubikey-agent/internal/piv"
-	"golang.org/x/crypto/ssh"
+	"filippo.io/yubikey-agent/internal/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
 
