@@ -527,6 +527,28 @@ func TestPINPolicy(t *testing.T) {
 	})
 }
 
+// TestAlwaysPINTries verifies that PINPolicyAlways prompts report remaining
+// tries (or -1 when unknown on firmware < 5.3) even when already verified,
+// never 0.
+func TestAlwaysPINTries(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.provision(piv.PINPolicyAlways, piv.TouchPolicyNever)
+		for i := range 2 {
+			if err := e.sign(key); err != nil {
+				t.Fatalf("signature %d: %v", i+1, err)
+			}
+		}
+		// The second prompt occurs while the PIN is still verified from the first.
+		want := []int{3, 3}
+		if !e.metadata() {
+			want = []int{3, -1}
+		}
+		if got := e.prompts(); !slices.Equal(got, want) {
+			t.Errorf("the PIN prompts had %v tries left, want %v (-1 is no count)", got, want)
+		}
+	})
+}
+
 // TestOtherProgram verifies that another program can share the YubiKey with
 // the agent and reuse PIN verification across both connections.
 func TestOtherProgram(t *testing.T) {

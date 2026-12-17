@@ -274,17 +274,17 @@ func completeSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error
 	if err != nil {
 		return nil, fmt.Errorf("Failed to access the YubiKey: %w", err)
 	}
+	retries := pinRetries(yk, st)
 	yk.End()
 	var rejected []string
 	for {
 		switch {
-		case st.Verified:
-			// PINStatus does not report remaining retries when already verified.
+		case retries < 0:
 			fmt.Fprint(out, "PIN: ")
-		case st.Retries == 0:
+		case retries == 0:
 			return nil, errBlocked
 		default:
-			fmt.Fprintf(out, "PIN (%d tries left): ", st.Retries)
+			fmt.Fprintf(out, "PIN (%d tries left): ", retries)
 		}
 		pin, err := readPIN()
 		fmt.Fprint(out, "\n")
@@ -308,7 +308,7 @@ func completeSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error
 		if errors.As(err, &wrong) {
 			yk.End()
 			fmt.Fprintln(out, "Wrong PIN, try again.")
-			st = piv.PINStatus{Retries: wrong.Retries}
+			retries = wrong.Retries
 			rejected = append(rejected, string(pin))
 			continue
 		}

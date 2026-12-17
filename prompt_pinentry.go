@@ -16,11 +16,15 @@ import (
 )
 
 func getPIN(serial uint32, retries int, wrong bool) (string, error) {
+	desc := fmt.Sprintf("YubiKey serial number: %d", serial)
+	if retries >= 0 {
+		desc += fmt.Sprintf(" (%d tries remaining)", retries)
+	}
 	options := []pinentry.ClientOption{
 		pinentry.WithBinaryNameFromGnuPGAgentConf(),
 		pinentry.WithGPGTTY(),
 		pinentry.WithTitle("yubikey-agent PIN Prompt"),
-		pinentry.WithDesc(fmt.Sprintf("YubiKey serial number: %d (%d tries remaining)", serial, retries)),
+		pinentry.WithDesc(desc),
 		pinentry.WithPrompt("Please enter your PIN:"),
 		// Enable opt-in external PIN caching (in the OS keychain).
 		// https://gist.github.com/mdeguzis/05d1f284f931223624834788da045c65#file-info-pinentry-L324

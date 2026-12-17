@@ -20,7 +20,7 @@ app.includeStandardAdditions = true
 app.displayDialog(
 	{{ if .Wrong }}"Wrong PIN, try again.\n\n" +
 	{{ end }}"YubiKey serial number: {{ .Serial }} " +
-	"({{ .Tries }} tries remaining)\n\n" +
+	"{{ if ge .Tries 0 }}({{ .Tries }} tries remaining){{ end }}\n\n" +
 	"Please enter your PIN:", {
     defaultAnswer: "",
 	withTitle: "yubikey-agent PIN prompt",

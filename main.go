@@ -123,8 +123,8 @@ type Agent struct {
 	client piv.Client
 
 	// prompt asks the user for the PIN of the YubiKey with the given serial
-	// number and remaining retries, indicating a prior wrong entry when wrong
-	// is true. If nil, defaults to the system pinentry.
+	// number and remaining retries (negative if unknown), indicating a prior
+	// wrong entry when wrong is true. If nil, defaults to the system pinentry.
 	prompt func(serial uint32, retries int, wrong bool) (string, error)
 
 	// notify displays a user notification. If nil, defaults to desktop
@@ -427,13 +427,15 @@ func (a *Agent) unlock(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, e
 			return s, policy, nil
 		}
 
+		retries := pinRetries(a.yk, st)
+
 		// Release the transaction while waiting for user input so other
 		// processes can use the YubiKey.
 		a.yk.End()
-		if !st.Verified && st.Retries == 0 {
+		if retries == 0 {
 			return nil, 0, a.pinBlocked()
 		}
-		pin, err := a.getPIN(st.Retries, len(rejected) > 0)
+		pin, err := a.getPIN(retries, len(rejected) > 0)
 		if err != nil {
 			return nil, 0, fmt.Errorf("pin prompt: %v", err)
 		}
@@ -472,6 +474,17 @@ func (a *Agent) unlock(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, e
 	}
 }
 
+// pinRetries returns the remaining PIN retry count within an active
+// transaction, or -1 if unknown (e.g., PIN already verified on firmware < 5.3).
+func pinRetries(yk *piv.YubiKey, st piv.PINStatus) int {
+	if !st.Verified {
+		return st.Retries
+	}
+	if n, err := yk.PINRetries(); err == nil {
+		return n
+	}
+	return -1
+}
 func (a *Agent) pinBlocked() error {
 	log.Println("The PIN of the YubiKey is blocked after too many wrong tries.")
 	log.Println("Unblock it with the PUK, which yubikey-agent -setup set to the same value as the PIN:")

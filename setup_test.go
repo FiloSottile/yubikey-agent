@@ -96,6 +96,24 @@ func TestSetupOlderVersion(t *testing.T) {
 	})
 }
 
+// TestSetupPINTries verifies that setup displays remaining PIN tries even when
+// the agent has already verified the PIN.
+func TestSetupPINTries(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.olderSetup("hunter22")
+		if err := e.sign(key); err != nil {
+			t.Fatal(err)
+		}
+		out, err := e.typeSetup("hunter22")
+		if err != nil {
+			t.Fatalf("setup failed: %v\n%s", err, out)
+		}
+		if want := "PIN (3 tries left): "; !strings.Contains(out, want) {
+			t.Errorf("setup doesn't ask with %q:\n%s", want, out)
+		}
+	})
+}
+
 // TestSetupOtherTool verifies that setup adds an SSH key to a YubiKey
 // configured by another tool with a PIN-protected management key, without
 // modifying that tool's keys or PIN.
