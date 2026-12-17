@@ -169,7 +169,7 @@ func compare(key, fake whole) error {
 // differing maps PIV instructions to BER-TLV tags whose values legitimately
 // vary between two cards in the same state (keys, nonces, signatures, etc.).
 var differing = map[byte][]int{
-	insGenerate:     {0x81, 0x86},       // RSA modulus or EC/Ed25519 public key
+	insGenerate:     {0x81, 0x86, 0x87}, // RSA modulus, EC or Ed25519 public key, ML-DSA public key
 	insAuthenticate: {0x80, 0x81, 0x82}, // witness, challenge, response/signature
 	insGetData:      {0x53},             // stored data object
 	insGetMetadata:  {0x04},             // public key

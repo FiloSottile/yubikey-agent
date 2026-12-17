@@ -24,6 +24,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"crypto/mldsa"
 )
 
 // Instructions.
@@ -56,6 +58,9 @@ const (
 	algECCP256 = 0x11
 	algECCP384 = 0x14
 	algEd25519 = 0xe0
+	algMLDSA44 = 0xe2
+	algMLDSA65 = 0xe3
+	algMLDSA87 = 0xe4
 )
 
 // Key references and policies.
@@ -477,7 +482,13 @@ func (c *Card) authenticate(alg, key byte, data []byte) ([]byte, uint16, error) 
 		return nil, 0, notModeled("private key operation with data %x", data)
 	}
 	// Leading empty response tag (0x82) is optional.
-	if len(objs) == 2 && objs[0].tag == 0x82 && len(objs[0].value) == 0 {
+	if len(objs) >= 2 && objs[0].tag == 0x82 && len(objs[0].value) == 0 {
+		objs = objs[1:]
+	}
+	// ML-DSA signatures may include a context TLV before the message.
+	var context string
+	if _, ok := s.key.(*mldsa.PrivateKey); ok && len(objs) == 2 && objs[0].tag == 0x87 && len(objs[0].value) > 0 {
+		context = string(objs[0].value)
 		objs = objs[1:]
 	}
 	if len(objs) != 1 || objs[0].tag != 0x81 {
@@ -498,6 +509,10 @@ func (c *Card) authenticate(alg, key byte, data []byte) ([]byte, uint16, error) 
 	case ed25519.PrivateKey:
 		if len(msg) > 3000 {
 			return nil, 0, notModeled("Ed25519 signature of %d bytes", len(msg))
+		}
+	case *mldsa.PrivateKey:
+		if len(msg) > 3000 || len(context) > 255 {
+			return nil, 0, notModeled("ML-DSA signature of %d bytes with a context of %d bytes", len(msg), len(context))
 		}
 	}
 
@@ -541,6 +556,8 @@ func (c *Card) authenticate(alg, key byte, data []byte) ([]byte, uint16, error) 
 		sig, err = ecdsa.SignASN1(rand.Reader, k, msg)
 	case ed25519.PrivateKey:
 		sig = ed25519.Sign(k, msg)
+	case *mldsa.PrivateKey:
+		sig, err = k.Sign(nil, msg, &mldsa.Options{Context: context})
 	}
 	if err != nil {
 		return nil, 0, err
@@ -578,6 +595,8 @@ func publicKeyData(key crypto.PublicKey) []byte {
 		return encodeTLV(0x86, elliptic.Marshal(k.Curve, k.X, k.Y))
 	case ed25519.PublicKey:
 		return encodeTLV(0x86, k)
+	case *mldsa.PublicKey:
+		return encodeTLV(0x87, k.Bytes())
 	case *rsa.PublicKey:
 		e := big.NewInt(int64(k.E)).Bytes()
 		return append(encodeTLV(0x81, k.N.Bytes()), encodeTLV(0x82, e)...)
@@ -644,7 +663,13 @@ func (c *Card) generate(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 		s.key, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	case s.alg == algEd25519 && c.fw.ed25519:
 		_, s.key, err = ed25519.GenerateKey(rand.Reader)
-	case s.alg == algEd25519, s.alg == 0xee:
+	case s.alg == algMLDSA44 && c.fw.mldsa:
+		s.key, err = mldsa.GenerateKey(mldsa.MLDSA44())
+	case s.alg == algMLDSA65 && c.fw.mldsa:
+		s.key, err = mldsa.GenerateKey(mldsa.MLDSA65())
+	case s.alg == algMLDSA87 && c.fw.mldsa:
+		s.key, err = mldsa.GenerateKey(mldsa.MLDSA87())
+	case s.alg == algEd25519, s.alg == 0xee, s.alg == algMLDSA44, s.alg == algMLDSA65, s.alg == algMLDSA87:
 		return nil, swIncorrectData, nil
 	default:
 		return nil, 0, notModeled("key generation with algorithm %#02x on firmware %v", s.alg, c.fw)
@@ -896,6 +921,9 @@ func (c *Card) attest(p1, p2 byte) ([]byte, uint16, error) {
 	s := c.slots[p1]
 	if s == nil {
 		return nil, swIncorrectData, nil
+	}
+	if _, ok := s.key.(*mldsa.PrivateKey); ok {
+		return nil, 0, notModeled("attestation of an ML-DSA key")
 	}
 	serialNumber, err := asn1.Marshal(int64(c.serial))
 	if err != nil {

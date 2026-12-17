@@ -94,6 +94,8 @@ type Firmware struct {
 	defaultManagementAlg byte
 	// ed25519 reports whether slots support Ed25519 keys.
 	ed25519 bool
+	// mldsa reports whether slots support ML-DSA keys.
+	mldsa bool
 
 	// logout reports whether VERIFY with P1=0xff clears PIN verification.
 	logout bool
@@ -161,14 +163,17 @@ var (
 
 // Firmware600Beta models the 6.0.0 beta 1 firmware: it behaves like
 // [Firmware571], except it reports a pre-release version (0.0.1 from applets,
-// real version in management device info) and rejects 3DES management keys.
+// real version in management device info), rejects 3DES management keys, and
+// supports ML-DSA keys.
 //
 // https://github.com/Yubico/yubikey-manager/blob/release/6.0.0-beta.1/crates/yubikit/src/management.rs
+// https://github.com/Yubico/yubikey-manager/blob/release/6.0.0-beta.1/crates/yubikit/src/piv.rs
 var Firmware600Beta = func() *Firmware {
 	fw := *Firmware571
 	fw.version = [3]byte{6, 0, 0}
 	fw.prerelease = true
 	fw.tdesManagementKey = false
+	fw.mldsa = true
 	return &fw
 }()
 
