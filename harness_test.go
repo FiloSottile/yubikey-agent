@@ -10,12 +10,16 @@ import (
 	"bufio"
 	"bytes"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"os"
 	"slices"
@@ -23,8 +27,11 @@ import (
 	"sync"
 	"testing"
 
+	"crypto/mldsa"
+
 	"filippo.io/yubikey-agent/internal/fakeyk"
 	"filippo.io/yubikey-agent/internal/piv"
+	"filippo.io/yubikey-agent/internal/pivhybrid"
 	"filippo.io/yubikey-agent/internal/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
@@ -187,7 +194,7 @@ func (e *env) otherToolSetup(pin string) *x509.Certificate {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	cert, err := newCertificate(pub)
+	cert, err := otherToolCertificate(pub)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -195,6 +202,28 @@ func (e *env) otherToolSetup(pin string) *x509.Certificate {
 		e.t.Fatal(err)
 	}
 	return cert
+}
+
+// otherToolCertificate creates a certificate mimicking age-plugin-yubikey.
+func otherToolCertificate(pub crypto.PublicKey) (*x509.Certificate, error) {
+	// Sign with a throwaway key to avoid needing a PIN or touch; nothing verifies it.
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject: pkix.Name{
+			Organization:       []string{"age-plugin-yubikey"},
+			OrganizationalUnit: []string{"0.6.0"},
+			CommonName:         "age identity",
+		},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, pub, signer)
+	if err != nil {
+		return nil, err
+	}
+	return x509.ParseCertificate(der)
 }
 
 // otherToolAccess rotates the default PIN, PUK, and management key on yk,
@@ -297,6 +326,163 @@ func (e *env) provision(pin piv.PINPolicy, touch piv.TouchPolicy) ssh.PublicKey 
 	return key
 }
 
+func (e *env) ed25519() bool {
+	v := e.card.Firmware().Version()
+	return v.Major > 5 || v.Major == 5 && v.Minor >= 7
+}
+
+func (e *env) mldsa() bool {
+	return e.card.Firmware().Version().Major >= 6
+}
+
+// keyKind describes a key type that addKey can provision.
+type keyKind struct {
+	sshType string
+	alg     piv.Algorithm
+	stored  func() (crypto.Signer, error) // nil for non-hybrid keys
+	inSlot  string                        // slot algorithm name for test failure messages
+}
+
+func storedMLDSA(params mldsa.Parameters) func() (crypto.Signer, error) {
+	return func() (crypto.Signer, error) { return mldsa.GenerateKey(params) }
+}
+
+func storedEd25519() (crypto.Signer, error) {
+	_, key, err := ed25519.GenerateKey(nil)
+	return key, err
+}
+
+var (
+	kindP256    = keyKind{"ecdsa-sha2-nistp256", piv.AlgorithmEC256, nil, "P-256"}
+	kindP384    = keyKind{"ecdsa-sha2-nistp384", piv.AlgorithmEC384, nil, "P-384"}
+	kindEd25519 = keyKind{"ssh-ed25519", piv.AlgorithmEd25519, nil, "Ed25519"}
+	// Hybrids with the traditional key in the slot.
+	kindMLDSA87P384    = keyKind{"ssh-mldsa87-p384", piv.AlgorithmEC384, storedMLDSA(mldsa.MLDSA87()), "P-384"}
+	kindMLDSA44Ed25519 = keyKind{"ssh-mldsa44-ed25519", piv.AlgorithmEd25519, storedMLDSA(mldsa.MLDSA44()), "Ed25519"}
+	// Hybrid with the ML-DSA key in the slot.
+	kindMLDSA44Ed25519Card = keyKind{"ssh-mldsa44-ed25519", piv.AlgorithmMLDSA44, storedEd25519, "ML-DSA-44"}
+)
+
+// hybrids returns the hybrid key kinds supported by the fake YubiKey, with
+// the largest certificate last.
+func (e *env) hybrids() []keyKind {
+	var kinds []keyKind
+	if e.mldsa() {
+		kinds = append(kinds, kindMLDSA44Ed25519Card)
+	}
+	if e.ed25519() {
+		kinds = append(kinds, kindMLDSA44Ed25519)
+	}
+	return append(kinds, kindMLDSA87P384)
+}
+
+func (e *env) retired(key uint32) piv.Slot {
+	e.t.Helper()
+	s, ok := piv.RetiredKeyManagementSlot(key)
+	if !ok {
+		e.t.Fatalf("no slot %#02x", key)
+	}
+	return s
+}
+
+// compositeKey independently encodes an SSH composite public key from a and b
+// (one of which must be an ML-DSA public key) per draft-ietf-sshm-composite-sigs.
+func compositeKey(t *testing.T, sshType string, a, b crypto.PublicKey) ssh.PublicKey {
+	t.Helper()
+	pq, other := a, b
+	if _, ok := pq.(*mldsa.PublicKey); !ok {
+		pq, other = b, a
+	}
+	raw := pq.(*mldsa.PublicKey).Bytes()
+	switch traditional := other.(type) {
+	case *ecdsa.PublicKey:
+		q, err := traditional.Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw = append(raw, ssh.Marshal(struct{ Q []byte }{q})...)
+	case ed25519.PublicKey:
+		raw = append(raw, traditional...)
+	default:
+		t.Fatalf("no composite with a %T key", other)
+	}
+	key, err := ssh.ParsePublicKey(ssh.Marshal(struct {
+		Algo string
+		Key  []byte
+	}{sshType, raw}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// addKey provisions a key of kind in slot (0x9a or a retired slot) using the
+// default PIN and management key with TouchPolicyAlways, returning its SSH
+// public key.
+func (e *env) addKey(slot uint32, kind keyKind, pin piv.PINPolicy) ssh.PublicKey {
+	e.t.Helper()
+	yk, err := openYK(&e.agent.client, piv.Exclusive)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	// Reset the card to clear any PIN verification used while sealing.
+	defer yk.CloseWith(piv.ResetCard)
+	s := piv.SlotAuthentication
+	if slot != 0x9a {
+		s = e.retired(slot)
+	}
+	pub, err := yk.GenerateKey(piv.DefaultManagementKey, s, piv.Key{
+		Algorithm:   kind.alg,
+		PINPolicy:   pin,
+		TouchPolicy: piv.TouchPolicyAlways,
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.pin = piv.DefaultPIN
+	e.mu.Unlock()
+
+	if kind.stored == nil {
+		cert, err := newUnsignedCertificate(pub)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if err := yk.SetCertificate(piv.DefaultManagementKey, s, cert); err != nil {
+			e.t.Fatal(err)
+		}
+		key, err := ssh.NewPublicKey(pub)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		return key
+	}
+
+	if pin != piv.PINPolicyNever {
+		if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	stored, err := kind.stored()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := pivhybrid.SetStoredKey(yk, piv.DefaultManagementKey, s, pub, pin, stored); err != nil {
+		e.t.Fatal(err)
+	}
+	ext, err := pivhybrid.Extension(stored.Public())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	cert, err := newUnsignedCertificate(pub, ext)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := yk.SetCertificate(piv.DefaultManagementKey, s, cert); err != nil {
+		e.t.Fatal(err)
+	}
+	return compositeKey(e.t, kind.sshType, pub, stored.Public())
+}
 func (e *env) reader() string {
 	e.t.Helper()
 	readers, err := e.agent.client.Cards()

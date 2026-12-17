@@ -32,6 +32,9 @@ const (
 	KeyAlgoRSA       = ssh.KeyAlgoRSA
 	KeyAlgoRSASHA256 = ssh.KeyAlgoRSASHA256
 	KeyAlgoRSASHA512 = ssh.KeyAlgoRSASHA512
+	KeyAlgoECDSA256  = ssh.KeyAlgoECDSA256
+	KeyAlgoECDSA384  = ssh.KeyAlgoECDSA384
+	KeyAlgoED25519   = ssh.KeyAlgoED25519
 
 	// Composite algorithms from draft-ietf-sshm-composite-sigs.
 	KeyAlgoMLDSA44Ed25519 = ssh.KeyAlgoMLDSA44Ed25519
@@ -42,6 +45,8 @@ var (
 	NewPublicKey          = ssh.NewPublicKey
 	NewSignerFromKey      = ssh.NewSignerFromKey
 	MarshalAuthorizedKey  = ssh.MarshalAuthorizedKey
+	Marshal               = ssh.Marshal
+	Unmarshal             = ssh.Unmarshal
 	NewServerConn         = ssh.NewServerConn
 	NewClientConn         = ssh.NewClientConn
 	PublicKeysCallback    = ssh.PublicKeysCallback

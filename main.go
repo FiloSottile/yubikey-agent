@@ -8,9 +8,13 @@ package main
 
 import (
 	"bytes"
+	"cmp"
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -29,6 +33,7 @@ import (
 	"time"
 
 	"filippo.io/yubikey-agent/internal/piv"
+	"filippo.io/yubikey-agent/internal/pivhybrid"
 	"filippo.io/yubikey-agent/internal/ssh"
 	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/term"
@@ -252,7 +257,7 @@ func (a *Agent) getPIN(retries int, wrong bool) (string, error) {
 	return getPIN(a.serial, retries, wrong)
 }
 
-// List returns the SSH public key stored on the YubiKey.
+// List returns the SSH public keys stored on the YubiKey.
 //
 // If no YubiKey is plugged in or the YubiKey has not been set up, List returns
 // an empty list rather than an error, because some SSH clients abort
@@ -261,20 +266,25 @@ func (a *Agent) getPIN(retries int, wrong bool) (string, error) {
 func (a *Agent) List() ([]*agent.Key, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	pk, err := a.list(true)
-	if pk == nil || err != nil {
+	keys, err := a.list(true)
+	if err != nil {
 		return nil, err
 	}
-	return []*agent.Key{{
-		Format:  pk.Type(),
-		Blob:    pk.Marshal(),
-		Comment: fmt.Sprintf("YubiKey #%d PIV Slot 9a", a.serial),
-	}}, nil
+	var out []*agent.Key
+	for _, k := range keys {
+		out = append(out, &agent.Key{
+			Format:  k.public.Type(),
+			Blob:    k.public.Marshal(),
+			Comment: fmt.Sprintf("YubiKey #%d PIV Slot %v", a.serial, k.slot),
+		})
+	}
+	return out, nil
 }
 
-// list returns the YubiKey's SSH public key, or nil if no usable key is found.
-// When explain is true, it logs the reason no key is available.
-func (a *Agent) list(explain bool) (ssh.PublicKey, error) {
+// list returns the YubiKey's usable keys ordered strongest first, or nil if no
+// YubiKey or usable key is found. When explain is true, it logs why no keys
+// are available.
+func (a *Agent) list(explain bool) ([]*cardKey, error) {
 	if _, err := a.begin(); errors.Is(err, errNoYubiKey) {
 		if explain {
 			log.Println("No YubiKey detected.")
@@ -285,22 +295,113 @@ func (a *Agent) list(explain bool) (ssh.PublicKey, error) {
 	}
 	defer a.yk.End()
 
-	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
-	if errors.Is(err, piv.ErrNotFound) {
-		if !explain {
-			return nil, nil
-		}
-		switch hasKey, known := slotHasKey(a.yk, piv.SlotAuthentication); {
-		case hasKey:
-			log.Println("Slot 9a of the YubiKey has a key with no certificate, so yubikey-agent can't use it.")
-		case known:
-			log.Println("The YubiKey has no SSH key, run yubikey-agent -setup to make one.")
-		default:
-			log.Println("Slot 9a of the YubiKey has no certificate. If it has no key either, run yubikey-agent -setup to make one.")
-		}
+	keys, err := cardKeys(a.yk)
+	if err != nil {
+		return nil, err
+	}
+	if len(keys) > 0 || !explain {
+		return keys, nil
+	}
+	if _, err := a.yk.Certificate(piv.SlotAuthentication); !errors.Is(err, piv.ErrNotFound) {
 		return nil, nil
 	}
-	return pk, err
+	switch hasKey, known := slotHasKey(a.yk, piv.SlotAuthentication); {
+	case hasKey:
+		log.Println("Slot 9a of the YubiKey has a key with no certificate, so yubikey-agent can't use it.")
+	case known:
+		log.Println("The YubiKey has no SSH key, run yubikey-agent -setup to make one.")
+	default:
+		log.Println("Slot 9a of the YubiKey has no certificate. If it has no key either, run yubikey-agent -setup to make one.")
+	}
+	return nil, nil
+}
+
+type cardKey struct {
+	slot   piv.Slot
+	cert   *x509.Certificate
+	public ssh.PublicKey
+	hybrid bool // slot key paired with a piv-hybrid stored key
+}
+
+// cardKeys returns the YubiKey's usable keys ordered strongest first. Must be
+// called inside a transaction.
+//
+// Slot 9a is always served regardless of issuer; retired slots (0x82-0x95) are
+// only served if their certificate was issued by yubikey-agent, so keys
+// belonging to other tools are ignored.
+func cardKeys(yk *piv.YubiKey) ([]*cardKey, error) {
+	slots := []piv.Slot{piv.SlotAuthentication}
+	for key := uint32(0x82); key <= 0x95; key++ {
+		slot, _ := piv.RetiredKeyManagementSlot(key)
+		slots = append(slots, slot)
+	}
+	var keys []*cardKey
+	for _, slot := range slots {
+		cert, err := yk.Certificate(slot)
+		switch {
+		case errors.Is(err, piv.ErrNotFound):
+			continue
+		case errors.Is(err, piv.ErrInvalidCertificate) && slot != piv.SlotAuthentication:
+			// Not a yubikey-agent certificate; ignore.
+			continue
+		case errors.Is(err, piv.ErrInvalidCertificate):
+			log.Printf("Can't use the key in slot %v of the YubiKey: %v", slot, err)
+			continue
+		case err != nil:
+			return nil, fmt.Errorf("could not get public key: %w", err)
+		}
+		if slot != piv.SlotAuthentication && !ownCertificate(cert) {
+			continue
+		}
+		k := &cardKey{slot: slot, cert: cert}
+		stored, err := pivhybrid.StoredPublicKey(cert)
+		switch {
+		case err != nil:
+		case stored != nil:
+			k.hybrid = true
+			k.public, err = compositePublicKey(cert.PublicKey, stored)
+		default:
+			switch cert.PublicKey.(type) {
+			case *ecdsa.PublicKey, ed25519.PublicKey, *rsa.PublicKey:
+				k.public, err = ssh.NewPublicKey(cert.PublicKey)
+			default:
+				err = fmt.Errorf("unexpected public key type: %T", cert.PublicKey)
+			}
+		}
+		if err != nil {
+			log.Printf("Can't use the key in slot %v of the YubiKey: %v", slot, err)
+			continue
+		}
+		keys = append(keys, k)
+	}
+	slices.SortStableFunc(keys, func(a, b *cardKey) int {
+		return cmp.Compare(keyRank(a.public.Type()), keyRank(b.public.Type()))
+	})
+	return keys, nil
+}
+
+// ownCertificate reports whether cert was issued by yubikey-agent.
+func ownCertificate(cert *x509.Certificate) bool {
+	return slices.Equal(cert.Issuer.Organization, []string{"yubikey-agent"})
+}
+
+// keyRank orders SSH key types strongest first so clients offer stronger keys
+// before hitting a server's MaxAuthTries limit. Key types yubikey-agent does
+// not generate (which can only come from slot 9a) sort last.
+func keyRank(keyType string) int {
+	switch keyType {
+	case ssh.KeyAlgoMLDSA87P384:
+		return 0
+	case ssh.KeyAlgoMLDSA44Ed25519:
+		return 1
+	case ssh.KeyAlgoECDSA384:
+		return 2
+	case ssh.KeyAlgoED25519:
+		return 3
+	case ssh.KeyAlgoECDSA256:
+		return 4
+	}
+	return 5
 }
 
 // slotHasKey reports whether slot holds a key (even without a certificate).
@@ -316,34 +417,20 @@ func slotHasKey(yk *piv.YubiKey, slot piv.Slot) (hasKey, known bool) {
 	return false, false
 }
 
-func getPublicKey(yk *piv.YubiKey, slot piv.Slot) (ssh.PublicKey, error) {
-	cert, err := yk.Certificate(slot)
-	if err != nil {
-		return nil, fmt.Errorf("could not get public key: %w", err)
-	}
-	switch cert.PublicKey.(type) {
-	case *ecdsa.PublicKey:
-	case *rsa.PublicKey:
-	default:
-		return nil, fmt.Errorf("unexpected public key type: %T", cert.PublicKey)
-	}
-	pk, err := ssh.NewPublicKey(cert.PublicKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to process public key: %w", err)
-	}
-	return pk, nil
-}
-
-// Signers returns a signer for the YubiKey's key that delegates signing back
-// through the Agent.
+// Signers returns a signer for each key on the YubiKey, delegating signing
+// back through the Agent.
 func (a *Agent) Signers() ([]ssh.Signer, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	pk, err := a.list(false)
-	if pk == nil || err != nil {
+	keys, err := a.list(false)
+	if err != nil {
 		return nil, err
 	}
-	return []ssh.Signer{&signer{a, pk}}, nil
+	var signers []ssh.Signer
+	for _, k := range keys {
+		signers = append(signers, &signer{a, k.public})
+	}
+	return signers, nil
 }
 
 type signer struct {
@@ -378,23 +465,29 @@ var errNoMatch = errors.New("no private keys match the requested public key")
 // lookup resolves key to a card signer and its PIN policy within an active
 // transaction.
 func (a *Agent) lookup(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, error) {
-	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
-	if errors.Is(err, piv.ErrNotFound) {
-		return nil, 0, errNoMatch
-	}
+	keys, err := cardKeys(a.yk)
 	if err != nil {
 		return nil, 0, err
 	}
-	if !bytes.Equal(pk.Marshal(), key.Marshal()) {
+	blob := key.Marshal()
+	i := slices.IndexFunc(keys, func(k *cardKey) bool { return bytes.Equal(k.public.Marshal(), blob) })
+	if i < 0 {
 		return nil, 0, errNoMatch
 	}
-	policy, err := a.yk.PINPolicy(piv.SlotAuthentication)
+	k := keys[i]
+	policy, err := a.yk.PINPolicy(k.slot)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get the PIN policy: %w", err)
 	}
-	priv, err := a.yk.PrivateKey(piv.SlotAuthentication, pk.(ssh.CryptoPublicKey).CryptoPublicKey())
+	priv, err := a.yk.PrivateKey(k.slot, k.cert.PublicKey)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to prepare private key: %w", err)
+	}
+	if k.hybrid {
+		return &hybridSigner{
+			yk: a.yk, slot: k.slot, cert: k.cert, policy: policy,
+			public: k.public, priv: priv.(crypto.Signer),
+		}, policy, nil
 	}
 	s, err := ssh.NewSignerFromKey(priv)
 	if err != nil {

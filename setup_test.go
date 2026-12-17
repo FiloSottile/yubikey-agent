@@ -9,12 +9,16 @@ package main
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"filippo.io/yubikey-agent/internal/piv"
+	"filippo.io/yubikey-agent/internal/pivhybrid"
 	"filippo.io/yubikey-agent/internal/ssh"
 )
 
@@ -389,4 +393,58 @@ func TestSetupYubiKeyManager(t *testing.T) {
 			t.Errorf("after setup, ManagementKeyStored() = %v, %v, want true", stored, err)
 		}
 	})
+}
+
+func TestUnsignedCertificate(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext, err := pivhybrid.Extension(stored.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := newUnsignedCertificate(key.Public(), ext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !key.PublicKey.Equal(cert.PublicKey) {
+		t.Error("the certificate has another public key")
+	}
+	if got, err := pivhybrid.StoredPublicKey(cert); err != nil || !stored.PublicKey().Equal(got) {
+		t.Errorf("the certificate doesn't have the extension: %v", err)
+	}
+	if !slices.Equal(cert.Issuer.Organization, []string{"yubikey-agent"}) {
+		t.Errorf("the issuer is %v", cert.Issuer)
+	}
+	if !bytes.Equal(cert.RawIssuer, cert.RawSubject) {
+		t.Errorf("the issuer %v is not the subject %v", cert.Issuer, cert.Subject)
+	}
+	if cert.Version != 3 || cert.SerialNumber.Sign() <= 0 || !cert.NotBefore.Before(cert.NotAfter) {
+		t.Errorf("version %d, serial number %v, valid from %v to %v", cert.Version, cert.SerialNumber, cert.NotBefore, cert.NotAfter)
+	}
+
+	// Verify DER validity encoding: UTCTime (Z, no offset) before 2050 and
+	// GeneralizedTime from 2050 on.
+	notBefore := []byte(cert.NotBefore.UTC().Format("060102150405Z"))
+	notAfter := []byte(cert.NotAfter.UTC().Format("20060102150405Z"))
+	validity := append([]byte{0x30, 0x20, 0x17, 0x0d}, notBefore...)
+	validity = append(append(validity, 0x18, 0x0f), notAfter...)
+	if !bytes.Contains(cert.RawTBSCertificate, validity) {
+		t.Errorf("the certificate doesn't have the validity %x (%s to %s) in DER", validity, notBefore, notAfter)
+	}
+
+	// id-alg-unsigned (1.3.6.1.5.5.7.6.36) with no parameters and an empty signature.
+	unsigned := []byte{0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x24}
+	if !bytes.HasSuffix(cert.Raw, append(unsigned, 0x03, 0x01, 0x00)) {
+		t.Errorf("the certificate ends with %x, want the algorithm of an unsigned certificate and an empty signature", cert.Raw[len(cert.Raw)-20:])
+	}
+	// The same AlgorithmIdentifier must appear in TBSCertificate.
+	if !bytes.Contains(cert.RawTBSCertificate[:40], unsigned) {
+		t.Errorf("the signed part starts with %x, want the algorithm of an unsigned certificate in it", cert.RawTBSCertificate[:40])
+	}
 }

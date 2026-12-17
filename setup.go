@@ -12,8 +12,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +27,8 @@ import (
 
 	"filippo.io/yubikey-agent/internal/piv"
 	"filippo.io/yubikey-agent/internal/ssh"
+	"golang.org/x/crypto/cryptobyte"
+	cbasn1 "golang.org/x/crypto/cryptobyte/asn1"
 )
 
 // Version can be set at link time to override debug.BuildInfo.Main.Version,
@@ -114,6 +118,24 @@ const (
 	setupDone                      // already configured, nothing to add
 	setupPartial                   // PIN-protected management key with missing key or pivman flag
 )
+
+func getPublicKey(yk *piv.YubiKey, slot piv.Slot) (ssh.PublicKey, error) {
+	cert, err := yk.Certificate(slot)
+	if err != nil {
+		return nil, fmt.Errorf("could not get public key: %w", err)
+	}
+	switch cert.PublicKey.(type) {
+	case *ecdsa.PublicKey:
+	case *rsa.PublicKey:
+	default:
+		return nil, fmt.Errorf("unexpected public key type: %T", cert.PublicKey)
+	}
+	pk, err := ssh.NewPublicKey(cert.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to process public key: %w", err)
+	}
+	return pk, nil
+}
 
 // inspect determines what setup needs to do using only unauthenticated reads,
 // also returning slot 9a's public key if present. Must be called inside a
@@ -354,6 +376,80 @@ func generateKey(yk *piv.YubiKey, managementKey []byte) (ssh.PublicKey, error) {
 		return nil, fmt.Errorf("Failed to generate public key: %w", err)
 	}
 	return sshKey, nil
+}
+
+// newUnsignedCertificate builds an RFC 9925 unsigned X.509 certificate for pub
+// with Organization "yubikey-agent" and optional extensions. PIV certificates
+// only serve as public key containers, so no signature is needed; the agent
+// uses the issuer Organization to recognize its own keys in retired slots.
+func newUnsignedCertificate(pub crypto.PublicKey, extensions ...pkix.Extension) (*x509.Certificate, error) {
+	spki, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to generate certificate: %w", err)
+	}
+	// Omit Version from the subject/issuer: an ssh-mldsa87-p384 certificate is
+	// close to the YubiKey's maximum object size, and a long version string can
+	// push it over the limit.
+	name, err := asn1.Marshal(pkix.Name{
+		Organization: []string{"yubikey-agent"},
+		CommonName:   "SSH key",
+	}.ToRDNSequence())
+	if err != nil {
+		return nil, fmt.Errorf("Failed to generate certificate: %w", err)
+	}
+	// id-alg-unsigned (RFC 9925), with no parameters.
+	algorithm := func(b *cryptobyte.Builder) {
+		b.AddASN1(cbasn1.SEQUENCE, func(b *cryptobyte.Builder) {
+			b.AddASN1ObjectIdentifier(asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 6, 36})
+		})
+	}
+	// DER requires UTC timestamps.
+	now := time.Now().UTC()
+	var b cryptobyte.Builder
+	b.AddASN1(cbasn1.SEQUENCE, func(b *cryptobyte.Builder) {
+		b.AddASN1(cbasn1.SEQUENCE, func(b *cryptobyte.Builder) {
+			b.AddASN1(cbasn1.Tag(0).ContextSpecific().Constructed(), func(b *cryptobyte.Builder) {
+				b.AddASN1Int64(2) // v3
+			})
+			b.AddASN1BigInt(randomSerialNumber())
+			algorithm(b)
+			b.AddBytes(name) // issuer
+			b.AddASN1(cbasn1.SEQUENCE, func(b *cryptobyte.Builder) {
+				// RFC 5280 requires UTCTime through 2049 and GeneralizedTime from 2050 on.
+				b.AddASN1UTCTime(now)
+				b.AddASN1GeneralizedTime(now.AddDate(42, 0, 0))
+			})
+			b.AddBytes(name) // subject
+			b.AddBytes(spki)
+			if len(extensions) == 0 {
+				return
+			}
+			b.AddASN1(cbasn1.Tag(3).ContextSpecific().Constructed(), func(b *cryptobyte.Builder) {
+				b.AddASN1(cbasn1.SEQUENCE, func(b *cryptobyte.Builder) {
+					for _, e := range extensions {
+						b.AddASN1(cbasn1.SEQUENCE, func(b *cryptobyte.Builder) {
+							b.AddASN1ObjectIdentifier(e.Id)
+							if e.Critical {
+								b.AddASN1Boolean(true)
+							}
+							b.AddASN1OctetString(e.Value)
+						})
+					}
+				})
+			})
+		})
+		algorithm(b)
+		b.AddASN1BitString(nil) // no signature
+	})
+	der, err := b.Bytes()
+	if err != nil {
+		return nil, fmt.Errorf("Failed to generate certificate: %w", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to parse certificate: %w", err)
+	}
+	return cert, nil
 }
 
 // newCertificate creates a certificate holding pub, signed by a throwaway key,
