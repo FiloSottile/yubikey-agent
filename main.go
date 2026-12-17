@@ -45,6 +45,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -setup\n")
 		fmt.Fprintf(os.Stderr, "\n")
+		// TODO(filippo): this line is about one key.
 		fmt.Fprintf(os.Stderr, "\t\tGenerate a new SSH key on the attached YubiKey.\n")
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\tyubikey-agent -l PATH\n")
@@ -56,6 +57,8 @@ func main() {
 	socketPath := flag.String("l", "", "agent: path of the UNIX socket to listen on")
 	resetFlag := flag.Bool("really-delete-all-piv-keys", false, "setup: reset the PIV applet")
 	setupFlag := flag.Bool("setup", false, "setup: configure a new YubiKey")
+	// TODO(filippo): write this text, and mention the flag in the usage.
+	weakFlag := flag.Bool("include-weak-compatibility-key", false, "setup: also make a 256-bit key")
 	flag.Parse()
 
 	if flag.NArg() > 0 {
@@ -68,7 +71,7 @@ func main() {
 		readPIN := func() ([]byte, error) {
 			return term.ReadPassword(int(os.Stdin.Fd()))
 		}
-		if err := setupYK(&piv.Client{}, *resetFlag, os.Stdin, os.Stdout, readPIN); err != nil {
+		if err := setupYK(&piv.Client{}, *resetFlag, *weakFlag, os.Stdin, os.Stdout, readPIN); err != nil {
 			log.Fatalln(err)
 		}
 	} else {

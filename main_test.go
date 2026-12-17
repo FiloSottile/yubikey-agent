@@ -204,7 +204,7 @@ func TestLogin(t *testing.T) {
 		if got := e.card.Touches(); got != 0 {
 			t.Errorf("the YubiKey was touched %d times for a server that doesn't know the key", got)
 		}
-		if err := e.login(keys[0]); err != nil {
+		if err := e.login(loginKey(keys)); err != nil {
 			t.Fatalf("login: %v", err)
 		}
 		if got := e.card.Touches(); got != 1 {
@@ -290,7 +290,8 @@ func TestSameWrongPIN(t *testing.T) {
 // further PIN prompts.
 func TestBlockedPIN(t *testing.T) {
 	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
+		keys := e.setup("hunter22")
+		key := keys[0]
 		e.answer("hunter31", "hunter32", "hunter33")
 		if err := e.sign(key); err == nil {
 			t.Error("the agent signed with three wrong PINs")
@@ -320,7 +321,7 @@ func TestBlockedPIN(t *testing.T) {
 		if got := e.card.Touches(); got != 0 {
 			t.Errorf("the YubiKey was touched %d times without the PIN", got)
 		}
-		if listed := e.keys(); !sameKeys(listed, []ssh.PublicKey{key}) {
+		if listed := e.keys(); !sameKeys(listed, keys) {
 			t.Errorf("with a blocked PIN the agent lists %v", listed)
 		}
 	})
@@ -476,11 +477,12 @@ func TestForget(t *testing.T) {
 // trigger a single PIN prompt.
 func TestConcurrent(t *testing.T) {
 	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
+		keys := e.setup("hunter22")
+		key := keys[0]
 		var wg sync.WaitGroup
 		for range 8 {
 			wg.Go(func() {
-				if !sameKeys(e.keys(), []ssh.PublicKey{key}) {
+				if !sameKeys(e.keys(), keys) {
 					t.Error("a client got another list of keys")
 				}
 				if err := e.sign(key); err != nil {
@@ -769,7 +771,7 @@ func TestOtherProgram(t *testing.T) {
 		if err := other.Begin(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := other.Certificate(piv.SlotAuthentication); err != nil {
+		if _, err := other.Certificate(e.retired(0x82)); err != nil {
 			t.Errorf("the other program can't read the certificate: %v", err)
 		}
 		if err := other.VerifyPIN("hunter22"); err != nil {
@@ -795,7 +797,8 @@ func TestOtherProgram(t *testing.T) {
 // for the PIN after another program switches applets.
 func TestOtherApplication(t *testing.T) {
 	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
+		keys := e.setup("hunter22")
+		key := keys[0]
 		if err := e.sign(key); err != nil {
 			t.Fatal(err)
 		}
@@ -809,7 +812,7 @@ func TestOtherApplication(t *testing.T) {
 			t.Fatalf("selecting the OpenPGP application: %x, %v", resp, err)
 		}
 
-		if listed := e.keys(); !sameKeys(listed, []ssh.PublicKey{key}) {
+		if listed := e.keys(); !sameKeys(listed, keys) {
 			t.Errorf("after another application was selected the agent lists %v", listed)
 		}
 		if err := e.sign(key); err != nil {
@@ -856,7 +859,7 @@ func TestPromptReleasesCard(t *testing.T) {
 					done <- err
 					return
 				}
-				_, err := other.Certificate(piv.SlotAuthentication)
+				_, err := other.Certificate(e.retired(0x82))
 				other.End()
 				done <- err
 			}()

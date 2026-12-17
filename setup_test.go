@@ -23,81 +23,94 @@ import (
 )
 
 // TestSetupAgain verifies that re-running setup on a configured YubiKey prints
-// its public key without prompting for a PIN or modifying the card.
-func TestSetupAgain(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		keys := e.setup("hunter22")
-		key := e.managementKey("hunter22")
-		out, err := e.typeSetup()
-		if err != nil {
-			t.Fatalf("the second setup failed: %v\n%s", err, out)
-		}
-		if !strings.Contains(out, "This YubiKey is already set up") {
-			t.Errorf("the second setup doesn't say that the YubiKey is set up:\n%s", out)
-		}
-		if printed := publicKeys(out); !samePublicKeys(printed, keys) {
-			t.Errorf("the second setup printed %v, want %v", printed, keys)
-		}
-		if listed := e.keys(); !sameKeys(listed, keys) {
-			t.Errorf("after the second setup the agent lists %v, want %v", listed, keys)
-		}
-		if err := e.sign(keys[0]); err != nil {
-			t.Errorf("signature with the PIN of the first setup: %v", err)
-		}
-		if !bytes.Equal(e.managementKey("hunter22"), key) {
-			t.Error("the second setup changed the management key")
-		}
-	})
+// its public keys without prompting for a PIN or modifying the card.
+func TestSetupAgain(t *testing.T) { eachFirmware(t, testSetupAgain) }
+
+func testSetupAgain(t *testing.T, e *env) {
+	keys := e.setup("hunter22")
+	key := e.managementKey("hunter22")
+	out, err := e.typeSetup()
+	if err != nil {
+		t.Fatalf("the second setup failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "This YubiKey is already set up") {
+		t.Errorf("the second setup doesn't say that the YubiKey is set up:\n%s", out)
+	}
+	if printed := publicKeys(out); !samePublicKeys(printed, keys) {
+		t.Errorf("the second setup printed %v, want %v", printed, keys)
+	}
+	if listed := e.keys(); !sameKeys(listed, keys) {
+		t.Errorf("after the second setup the agent lists %v, want %v", listed, keys)
+	}
+	if err := e.sign(keys[0]); err != nil {
+		t.Errorf("signature with the PIN of the first setup: %v", err)
+	}
+	if !bytes.Equal(e.managementKey("hunter22"), key) {
+		t.Error("the second setup changed the management key")
+	}
 }
 
 // TestSetupOlderVersion verifies that setup upgrades a YubiKey from an older
-// yubikey-agent by setting the pivman flag while keeping the existing key,
-// PIN, and management key.
-func TestSetupOlderVersion(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.olderSetup("hunter22")
-		mk := e.managementKey("hunter22")
+// yubikey-agent by adding the new keys and setting the pivman flag while
+// keeping the existing slot 9a key, PIN, and management key.
+func TestSetupOlderVersion(t *testing.T) { eachFirmware(t, testSetupOlderVersion) }
 
-		// Cancelling at the PIN prompt leaves the card unchanged.
+func testSetupOlderVersion(t *testing.T, e *env) {
+	key := e.olderSetup("hunter22")
+	mk := e.managementKey("hunter22")
+
+	// Cancelling at the PIN prompt leaves the card unchanged.
+	out, err := e.typeSetup()
+	if err == nil {
+		t.Fatalf("setup worked without the PIN:\n%s", out)
+	}
+	const message = "This YubiKey is partially set up.\n" +
+		"To complete setup, enter the PIN or Ctrl-C to stop (no keys will be deleted)."
+	if !strings.Contains(out, message) {
+		t.Errorf("setup doesn't explain why it asks for the PIN:\n%s", out)
+	}
+	if e.marked() {
+		t.Error("setup changed the YubiKey without the PIN")
+	}
+
+	// Wrong PIN followed by the right PIN completes setup.
+	out, err = e.typeSetup("hunter33", "hunter22")
+	if err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Wrong PIN") || !strings.Contains(out, "2 tries left") {
+		t.Errorf("setup doesn't say that the PIN was wrong, with the tries left:\n%s", out)
+	}
+	printed := publicKeys(out)
+	if got, want := keyTypes(printed), append(e.defaultTypes(), key.Type()); !slices.Equal(got, want) {
+		t.Fatalf("setup printed keys of types %v, want %v", got, want)
+	}
+	if last := printed[len(printed)-1]; !bytes.Equal(last.Marshal(), key.Marshal()) {
+		t.Error("the last key that setup printed is not the key of the first setup")
+	}
+	if listed := e.keys(); !sameKeys(listed, printed) {
+		t.Errorf("the agent lists %v, want %v", listed, printed)
+	}
+	if !e.marked() {
+		t.Error("after setup, the YubiKey has no mark for YubiKey Manager")
+	}
+	if !bytes.Equal(e.managementKey("hunter22"), mk) {
+		t.Error("setup changed the management key")
+	}
+	e.signEach(printed)
+
+	// Subsequent runs report already set up, even with
+	// -include-weak-compatibility-key (the old key counts).
+	for _, weak := range []bool{false, true} {
+		e.weakKey = weak
 		out, err := e.typeSetup()
-		if err == nil {
-			t.Fatalf("setup worked without the PIN:\n%s", out)
-		}
-		const message = "This YubiKey is partially set up.\n" +
-			"To complete setup, enter the PIN or Ctrl-C to stop (no keys will be deleted)."
-		if !strings.Contains(out, message) {
-			t.Errorf("setup doesn't explain why it asks for the PIN:\n%s", out)
-		}
-		if e.marked() {
-			t.Error("setup changed the YubiKey without the PIN")
-		}
-
-		// Wrong PIN followed by the right PIN completes setup.
-		out, err = e.typeSetup("hunter33", "hunter22")
-		if err != nil {
-			t.Fatalf("setup failed: %v\n%s", err, out)
-		}
-		if !strings.Contains(out, "Wrong PIN") || !strings.Contains(out, "2 tries left") {
-			t.Errorf("setup doesn't say that the PIN was wrong, with the tries left:\n%s", out)
-		}
-		if printed := publicKeys(out); !samePublicKeys(printed, []ssh.PublicKey{key}) {
-			t.Errorf("setup printed %v, want the key of the first setup", printed)
-		}
-		if !e.marked() {
-			t.Error("after setup, the YubiKey has no mark for YubiKey Manager")
-		}
-		if !bytes.Equal(e.managementKey("hunter22"), mk) {
-			t.Error("setup changed the management key")
-		}
-		if err := e.sign(key); err != nil {
-			t.Errorf("signature with the key and the PIN of the first setup: %v", err)
-		}
-
-		// Subsequent runs should report already set up.
-		if out, err := e.typeSetup(); err != nil || !strings.Contains(out, "This YubiKey is already set up") {
+		if err != nil || !strings.Contains(out, "This YubiKey is already set up") {
 			t.Errorf("setup of the completed YubiKey: %v\n%s", err, out)
 		}
-	})
+		if again := publicKeys(out); !samePublicKeys(again, printed) {
+			t.Errorf("setup of the completed YubiKey printed %v, want %v", again, printed)
+		}
+	}
 }
 
 // TestSetupPINTries verifies that setup displays remaining PIN tries even when
@@ -118,43 +131,35 @@ func TestSetupPINTries(t *testing.T) {
 	})
 }
 
-// TestSetupOtherTool verifies that setup adds an SSH key to a YubiKey
-// configured by another tool with a PIN-protected management key, without
-// modifying that tool's keys or PIN.
-func TestSetupOtherTool(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		other := e.otherToolSetup("hunter22")
-		mk := e.managementKey("hunter22")
-		out, err := e.typeSetup("hunter22")
-		if err != nil {
-			t.Fatalf("setup failed: %v\n%s", err, out)
-		}
-		if !strings.Contains(out, "This YubiKey is partially set up") {
-			t.Errorf("setup doesn't explain why it asks for the PIN:\n%s", out)
-		}
-		keys := publicKeys(out)
-		if len(keys) != 1 {
-			t.Fatalf("setup printed %d keys, want one:\n%s", len(keys), out)
-		}
-		if listed := e.keys(); !sameKeys(listed, keys) {
-			t.Errorf("the agent lists %v, want %v", listed, keys)
-		}
-		if err := e.sign(keys[0]); err != nil {
-			t.Errorf("signature with the new key and the PIN of the other tool: %v", err)
-		}
-		if !bytes.Equal(e.managementKey("hunter22"), mk) {
-			t.Error("setup changed the management key")
-		}
-		yk := e.otherProgram()
-		if err := yk.Begin(); err != nil {
-			t.Fatal(err)
-		}
-		defer yk.End()
-		slot, _ := piv.RetiredKeyManagementSlot(0x82)
-		if cert, err := yk.Certificate(slot); err != nil || !cert.Equal(other) {
-			t.Errorf("the certificate of the other tool: %v, want it unchanged", err)
-		}
-	})
+// TestSetupOtherTool verifies that setup adds SSH keys to a YubiKey configured
+// by another tool with a PIN-protected management key, without modifying that
+// tool's keys or PIN.
+func TestSetupOtherTool(t *testing.T) { eachFirmware(t, testSetupOtherTool) }
+
+func testSetupOtherTool(t *testing.T, e *env) {
+	other := e.otherToolSetup("hunter22")
+	mk := e.managementKey("hunter22")
+	out, err := e.typeSetup("hunter22")
+	if err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "This YubiKey is partially set up") {
+		t.Errorf("setup doesn't explain why it asks for the PIN:\n%s", out)
+	}
+	keys := publicKeys(out)
+	if got, want := keyTypes(keys), e.defaultTypes(); !slices.Equal(got, want) {
+		t.Fatalf("setup printed keys of types %v, want %v", got, want)
+	}
+	if listed := e.keys(); !sameKeys(listed, keys) {
+		t.Errorf("the agent lists %v, want %v", listed, keys)
+	}
+	e.signEach(keys)
+	if !bytes.Equal(e.managementKey("hunter22"), mk) {
+		t.Error("setup changed the management key")
+	}
+	if cert := e.certificates()[0x82]; cert == nil || !cert.Equal(other) {
+		t.Error("the certificate of the other tool is not in its slot")
+	}
 }
 
 // TestSetupUnknownManagementKey verifies that setup fails before prompting for
@@ -292,43 +297,255 @@ func TestSetupReset(t *testing.T) {
 	})
 }
 
-// TestSetupKeyNoCertificate verifies that setup refuses to overwrite an
-// uncertificated key in slot 9a on firmware supporting GET METADATA.
-func TestSetupKeyNoCertificate(t *testing.T) {
+// TestSetupKeyNoCertificate verifies that setup leaves an uncertificated key
+// untouched on firmware supporting GET METADATA.
+func TestSetupKeyNoCertificate(t *testing.T) { eachFirmware(t, testSetupKeyNoCertificate) }
+
+func testSetupKeyNoCertificate(t *testing.T, e *env) {
+	key := e.otherProgramKey()
+	// -include-weak-compatibility-key tries slot 9a first.
+	e.weakKey = true
+	keys := e.setup("hunter22")
+	if got, want := keyTypes(keys), append(e.defaultTypes(), e.weakType()); !slices.Equal(got, want) {
+		t.Fatalf("setup printed keys of types %v, want %v", got, want)
+	}
+	if listed := e.keys(); !sameKeys(listed, keys) {
+		t.Errorf("the agent lists %v, want %v", listed, keys)
+	}
+	e.signEach(keys)
+	if !e.metadata() {
+		return
+	}
+	if cert := e.certificates()[0x9a]; cert != nil {
+		t.Error("slot 9a has a certificate after setup")
+	}
+	yk := e.otherProgram()
+	if err := yk.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	defer yk.End()
+	info, err := yk.KeyInfo(piv.SlotAuthentication)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !key.(*ecdsa.PublicKey).Equal(info.PublicKey) {
+		t.Error("the key in slot 9a changed")
+	}
+}
+
+func TestSetupKeys(t *testing.T) { eachFirmware(t, testSetupKeys) }
+
+func testSetupKeys(t *testing.T, e *env) {
+	keys := e.setup("hunter22")
+	if got, want := keyTypes(keys), e.defaultTypes(); !slices.Equal(got, want) {
+		t.Fatalf("setup printed keys of types %v, want %v", got, want)
+	}
+	if listed := e.keys(); !sameKeys(listed, keys) {
+		t.Errorf("the agent lists %v, want %v", listed, keys)
+	}
+	e.signEach(keys)
+	if got := e.prompts(); len(got) != 1 {
+		t.Errorf("the user was asked for the PIN %d times, want once", len(got))
+	}
+
+	certs := e.certificates()
+	if len(certs) != len(keys) {
+		t.Errorf("the YubiKey has %d certificates, want one for each of the %d keys", len(certs), len(keys))
+	}
+	if certs[0x9a] != nil {
+		t.Error("slot 9a has a certificate, with no 256-bit key asked for")
+	}
+	// On firmware with ML-DSA, the ML-DSA half should be in the slot.
+	mldsaSlot := false
+	for _, cert := range certs {
+		if _, ok := cert.PublicKey.(*mldsa.PublicKey); ok {
+			mldsaSlot = true
+		}
+	}
+	if mldsaSlot != e.mldsa() {
+		t.Errorf("a slot holds an ML-DSA key: %v, want %v", mldsaSlot, e.mldsa())
+	}
+}
+
+func TestSetupNewWeakKey(t *testing.T) { eachFirmware(t, testSetupNewWeakKey) }
+
+func testSetupNewWeakKey(t *testing.T, e *env) {
+	e.weakKey = true
+	keys := e.setup("hunter22")
+	if got, want := keyTypes(keys), append(e.defaultTypes(), e.weakType()); !slices.Equal(got, want) {
+		t.Fatalf("setup printed keys of types %v, want %v", got, want)
+	}
+	if listed := e.keys(); !sameKeys(listed, keys) {
+		t.Errorf("the agent lists %v, want %v", listed, keys)
+	}
+	e.signEach(keys)
+	cert := e.certificates()[0x9a]
+	if cert == nil {
+		t.Fatal("slot 9a has no certificate")
+	}
+	weak, err := ssh.NewPublicKey(cert.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(weak.Marshal(), keys[len(keys)-1].Marshal()) {
+		t.Error("the key in slot 9a is not the 256-bit key that setup printed")
+	}
+}
+
+func TestSetupWeakKey(t *testing.T) { eachFirmware(t, testSetupWeakKey) }
+
+func testSetupWeakKey(t *testing.T, e *env) {
+	keys := e.setup("hunter22")
+	mk := e.managementKey("hunter22")
+	e.weakKey = true
+
+	// Cancelling at the PIN prompt leaves the card unchanged.
+	if out, err := e.typeSetup(); err == nil {
+		t.Fatalf("setup added a key without the PIN:\n%s", out)
+	}
+	if listed := e.keys(); !sameKeys(listed, keys) {
+		t.Errorf("after a setup without the PIN the agent lists %v, want %v", listed, keys)
+	}
+
+	out, err := e.typeSetup("hunter22")
+	if err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	printed := publicKeys(out)
+	if got, want := keyTypes(printed), append(e.defaultTypes(), e.weakType()); !slices.Equal(got, want) {
+		t.Fatalf("setup printed keys of types %v, want %v", got, want)
+	}
+	if !samePublicKeys(printed[:len(keys)], keys) {
+		t.Error("setup changed the keys that the YubiKey had")
+	}
+	if listed := e.keys(); !sameKeys(listed, printed) {
+		t.Errorf("the agent lists %v, want %v", listed, printed)
+	}
+	e.signEach(printed)
+	if !bytes.Equal(e.managementKey("hunter22"), mk) {
+		t.Error("setup changed the management key")
+	}
+
+	// Subsequent runs report already set up, with or without the flag.
+	for _, weak := range []bool{true, false} {
+		e.weakKey = weak
+		out, err := e.typeSetup()
+		if err != nil || !strings.Contains(out, "This YubiKey is already set up") {
+			t.Errorf("setup of the completed YubiKey: %v\n%s", err, out)
+		}
+		if again := publicKeys(out); !samePublicKeys(again, printed) {
+			t.Errorf("setup of the completed YubiKey printed %v, want %v", again, printed)
+		}
+	}
+}
+
+// TestSetupInterrupted verifies that setup resumes after an interrupted run,
+// keeping existing keys and skipping slots that hold an uncertificated key.
+func TestSetupInterrupted(t *testing.T) { eachFirmware(t, testSetupInterrupted) }
+
+func testSetupInterrupted(t *testing.T, e *env) {
+	// Simulate a setup interrupted after writing the first key and generating
+	// a second key without its certificate.
+	firstType := ssh.KeyAlgoMLDSA44Ed25519
+	if !e.ed25519() {
+		firstType = ssh.KeyAlgoMLDSA87P384
+	}
+	yk := e.open()
+	mk := e.otherToolAccess(yk, "hunter22", true)
+	if err := yk.VerifyPIN("hunter22"); err != nil {
+		t.Fatal(err)
+	}
+	first, err := makeKey(yk, mk, e.retired(0x82), firstType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stranded, err := yk.GenerateKey(mk, e.retired(0x83), piv.Key{
+		Algorithm:   piv.AlgorithmEC384,
+		PINPolicy:   piv.PINPolicyOnce,
+		TouchPolicy: keyTouchPolicy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	yk.CloseWith(piv.ResetCard)
+
+	out, err := e.typeSetup("hunter22")
+	if err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "This YubiKey is partially set up") {
+		t.Errorf("setup doesn't explain why it asks for the PIN:\n%s", out)
+	}
+	keys := publicKeys(out)
+	if got, want := keyTypes(keys), e.defaultTypes(); !slices.Equal(got, want) {
+		t.Fatalf("setup printed keys of types %v, want %v", got, want)
+	}
+	if !slices.ContainsFunc(keys, func(k ssh.PublicKey) bool {
+		return bytes.Equal(k.Marshal(), first.Marshal())
+	}) {
+		t.Error("setup didn't keep the key that the YubiKey had")
+	}
+	if listed := e.keys(); !sameKeys(listed, keys) {
+		t.Errorf("the agent lists %v, want %v", listed, keys)
+	}
+	e.signEach(keys)
+	if out, err := e.typeSetup(); err != nil || !strings.Contains(out, "This YubiKey is already set up") {
+		t.Errorf("setup of the completed YubiKey: %v\n%s", err, out)
+	}
+
+	if !e.metadata() {
+		return
+	}
+	if cert := e.certificates()[0x83]; cert != nil {
+		t.Error("setup used the slot of the key with no certificate")
+	}
+	other := e.otherProgram()
+	if err := other.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	defer other.End()
+	info, err := other.KeyInfo(e.retired(0x83))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stranded.(*ecdsa.PublicKey).Equal(info.PublicKey) {
+		t.Error("the key with no certificate changed")
+	}
+}
+
+// TestSetupNoRoom verifies that setup fails before prompting for a PIN when
+// all retired slots are occupied.
+func TestSetupNoRoom(t *testing.T) {
 	eachFirmware(t, func(t *testing.T, e *env) {
-		if !e.metadata() {
-			t.Skip("this firmware can't tell that a slot holds a key")
+		yk := e.open()
+		for key := uint32(0x82); key <= 0x95; key++ {
+			pub, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cert, err := otherToolCertificate(pub.Public())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := yk.SetCertificate(piv.DefaultManagementKey, e.retired(key), cert); err != nil {
+				t.Fatal(err)
+			}
 		}
-		key := e.otherProgramKey()
-		out, err := e.runSetup("hunter22", "hunter22")
+		yk.CloseWith(piv.ResetCard)
+
+		asked := false
+		e.onSetupPIN = func() { asked = true }
+		out, err := e.typeSetup("hunter22", "hunter22")
 		if err == nil {
-			t.Fatalf("setup replaced a key:\n%s", out)
+			t.Fatalf("setup worked with no slot left:\n%s", out)
 		}
-		if !strings.Contains(err.Error(), "--really-delete-all-piv-keys") {
-			t.Errorf("the error doesn't say how to start over: %v", err)
+		if asked {
+			t.Error("setup asked for a PIN that it has no use for")
 		}
-		if strings.Contains(out, "PIN") {
-			t.Errorf("setup asked for a PIN before it refused:\n%s", out)
-		}
-
-		yk, err := openYK(&e.agent.client, piv.Exclusive)
-		if err != nil {
-			t.Fatal(err)
-		}
-		info, err := yk.KeyInfo(piv.SlotAuthentication)
-		yk.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !key.(*ecdsa.PublicKey).Equal(info.PublicKey) {
-			t.Error("the key in slot 9a changed")
-		}
-
-		if err := e.runReset("delete"); err != nil {
-			t.Fatalf("reset: %v", err)
-		}
-		if err := e.sign(e.setup("hunter22")[0]); err != nil {
-			t.Errorf("signature after reset and setup: %v", err)
+		yk = e.open()
+		defer yk.Close()
+		if err := yk.AuthenticateManagementKey(piv.DefaultManagementKey); err != nil {
+			t.Errorf("after the refused setup, the default management key: %v", err)
 		}
 	})
 }
@@ -452,10 +669,6 @@ func TestUnsignedCertificate(t *testing.T) {
 func TestMakeKey(t *testing.T) { eachFirmware(t, testMakeKey) }
 
 func testMakeKey(t *testing.T, e *env) {
-	// Use a long pseudo-version to verify hybrid certificates still fit on the YubiKey.
-	defer func(v string) { Version = v }(Version)
-	Version = "v0.1.7-0.20261217012152-0123456789ab+dirty"
-
 	e.mu.Lock()
 	e.pin = piv.DefaultPIN
 	e.mu.Unlock()

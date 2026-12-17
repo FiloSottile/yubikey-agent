@@ -17,6 +17,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -26,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"crypto/mldsa"
 
@@ -68,8 +70,8 @@ type env struct {
 	pin     string   // PIN configured during setup
 	answers []string // queued responses for upcoming PIN prompts
 
-	// onSetupPIN is called while setup waits for the user to type a PIN.
-	onSetupPIN func()
+	weakKey    bool   // pass -include-weak-compatibility-key to setup
+	onSetupPIN func() // called while setup waits for the user to type a PIN
 	onPrompt   func() // called while a PIN prompt is open
 	prompted   []int  // tries left shown by each PIN prompt
 	wrong      []bool // whether each PIN prompt said the last PIN was wrong
@@ -129,15 +131,12 @@ func (e *env) metadata() bool {
 // another PIV tool. Requires the default management key and a closed agent.
 func (e *env) otherProgramKey() crypto.PublicKey {
 	e.t.Helper()
-	yk, err := openYK(&e.agent.client, piv.Exclusive)
-	if err != nil {
-		e.t.Fatal(err)
-	}
+	yk := e.open()
 	defer yk.Close()
 	pub, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, piv.Key{
 		Algorithm:   piv.AlgorithmEC256,
 		PINPolicy:   piv.PINPolicyOnce,
-		TouchPolicy: piv.TouchPolicyAlways,
+		TouchPolicy: keyTouchPolicy,
 	})
 	if err != nil {
 		e.t.Fatal(err)
@@ -149,16 +148,13 @@ func (e *env) otherProgramKey() crypto.PublicKey {
 // (PIN-protected management key and slot 9a key, without the pivman flag).
 func (e *env) olderSetup(pin string) ssh.PublicKey {
 	e.t.Helper()
-	yk, err := openYK(&e.agent.client, piv.Exclusive)
-	if err != nil {
-		e.t.Fatal(err)
-	}
+	yk := e.open()
 	defer yk.Close()
 	key := e.otherToolAccess(yk, pin, false)
 	pub, err := yk.GenerateKey(key, piv.SlotAuthentication, piv.Key{
 		Algorithm:   piv.AlgorithmEC256,
 		PINPolicy:   piv.PINPolicyOnce,
-		TouchPolicy: piv.TouchPolicyAlways,
+		TouchPolicy: keyTouchPolicy,
 	})
 	if err != nil {
 		e.t.Fatal(err)
@@ -177,22 +173,53 @@ func (e *env) olderSetup(pin string) ssh.PublicKey {
 	return sshKey
 }
 
+// newCertificate builds the signed certificate format used by older versions
+// of yubikey-agent.
+func newCertificate(pub crypto.PublicKey) (*x509.Certificate, error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to generate parent key: %w", err)
+	}
+	parent := &x509.Certificate{
+		Subject: pkix.Name{
+			Organization:       []string{"yubikey-agent"},
+			OrganizationalUnit: []string{"v0.1.6"},
+		},
+		PublicKey: priv.Public(),
+	}
+	template := &x509.Certificate{
+		Subject: pkix.Name{
+			CommonName: "SSH key",
+		},
+		NotAfter:     time.Now().AddDate(42, 0, 0),
+		NotBefore:    time.Now(),
+		SerialNumber: randomSerialNumber(),
+		KeyUsage:     x509.KeyUsageKeyAgreement | x509.KeyUsageDigitalSignature,
+	}
+	certBytes, err := x509.CreateCertificate(rand.Reader, template, parent, pub, priv)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to generate certificate: %w", err)
+	}
+	cert, err := x509.ParseCertificate(certBytes)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to parse certificate: %w", err)
+	}
+	return cert, nil
+}
+
 // otherToolSetup simulates a YubiKey configured by another tool such as
 // age-plugin-yubikey (PIN-protected management key with pivman flag, and a key
 // in retired slot 0x82).
 func (e *env) otherToolSetup(pin string) *x509.Certificate {
 	e.t.Helper()
-	yk, err := openYK(&e.agent.client, piv.Exclusive)
-	if err != nil {
-		e.t.Fatal(err)
-	}
+	yk := e.open()
 	defer yk.Close()
 	key := e.otherToolAccess(yk, pin, true)
 	slot, _ := piv.RetiredKeyManagementSlot(0x82)
 	pub, err := yk.GenerateKey(key, slot, piv.Key{
 		Algorithm:   piv.AlgorithmEC256,
 		PINPolicy:   piv.PINPolicyOnce,
-		TouchPolicy: piv.TouchPolicyAlways,
+		TouchPolicy: keyTouchPolicy,
 	})
 	if err != nil {
 		e.t.Fatal(err)
@@ -513,6 +540,7 @@ func (e *env) addKey(slot uint32, kind keyKind, pin piv.PINPolicy) ssh.PublicKey
 	}
 	return compositeKey(e.t, kind.sshType, pub, stored.Public())
 }
+
 func (e *env) reader() string {
 	e.t.Helper()
 	readers, err := e.agent.client.Cards()
@@ -614,7 +642,87 @@ func (e *env) setup(pin string) []ssh.PublicKey {
 	return keys
 }
 
-// samePublicKeys reports whether a and b are the same keys in the same order.
+// defaultTypes returns the SSH key types setup provisions by default for this
+// firmware, strongest first.
+func (e *env) defaultTypes() []string {
+	switch {
+	case e.mldsa():
+		return []string{ssh.KeyAlgoMLDSA44Ed25519, ssh.KeyAlgoECDSA384}
+	case e.ed25519():
+		return []string{ssh.KeyAlgoMLDSA87P384, ssh.KeyAlgoMLDSA44Ed25519, ssh.KeyAlgoECDSA384}
+	}
+	return []string{ssh.KeyAlgoMLDSA87P384, ssh.KeyAlgoECDSA384}
+}
+
+// weakType returns the 256-bit compatibility key type setup adds for this
+// firmware.
+func (e *env) weakType() string {
+	if e.ed25519() {
+		return ssh.KeyAlgoED25519
+	}
+	return ssh.KeyAlgoECDSA256
+}
+
+func keyTypes(keys []ssh.PublicKey) []string {
+	var types []string
+	for _, k := range keys {
+		types = append(types, k.Type())
+	}
+	return types
+}
+
+// certificates returns all certificates in slot 9a and retired slots, keyed by
+// slot ID.
+func (e *env) certificates() map[uint32]*x509.Certificate {
+	e.t.Helper()
+	yk := e.otherProgram()
+	if err := yk.Begin(); err != nil {
+		e.t.Fatal(err)
+	}
+	defer yk.End()
+	certs := make(map[uint32]*x509.Certificate)
+	slots := []piv.Slot{piv.SlotAuthentication}
+	for key := uint32(0x82); key <= 0x95; key++ {
+		slots = append(slots, e.retired(key))
+	}
+	for _, slot := range slots {
+		cert, err := yk.Certificate(slot)
+		if errors.Is(err, piv.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			e.t.Fatalf("the certificate of slot %v: %v", slot, err)
+		}
+		certs[slot.Key] = cert
+	}
+	return certs
+}
+
+// signEach signs with each key and verifies the expected touch count.
+func (e *env) signEach(keys []ssh.PublicKey) {
+	e.t.Helper()
+	for _, key := range keys {
+		touches := e.touches()
+		if err := e.sign(key); err != nil {
+			e.t.Errorf("signature with the %s key: %v", key.Type(), err)
+		}
+		if got := e.touches() - touches; got != e.touchesPerSignature() {
+			e.t.Errorf("a signature with the %s key took %d touches, want %d", key.Type(), got, e.touchesPerSignature())
+		}
+	}
+}
+
+// loginKey returns the first key supported by x/crypto/ssh's SSH client
+// (skipping ssh-mldsa87-p384).
+func loginKey(keys []ssh.PublicKey) ssh.PublicKey {
+	for _, k := range keys {
+		if k.Type() != ssh.KeyAlgoMLDSA87P384 {
+			return k
+		}
+	}
+	return nil
+}
+
 func samePublicKeys(a, b []ssh.PublicKey) bool {
 	return slices.EqualFunc(a, b, func(x, y ssh.PublicKey) bool {
 		return bytes.Equal(x.Marshal(), y.Marshal())
@@ -644,7 +752,7 @@ func (e *env) typeSetup(pins ...string) (output string, err error) {
 		return []byte(p), nil
 	}
 	out := &bytes.Buffer{}
-	err = setupYK(&e.agent.client, false, nil, out, readPIN)
+	err = setupYK(&e.agent.client, false, e.weakKey, nil, out, readPIN)
 	return out.String(), err
 }
 

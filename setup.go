@@ -9,12 +9,9 @@ package main
 import (
 	"bytes"
 	"crypto"
-	"crypto/ecdsa"
 	"crypto/ed25519"
-	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
@@ -22,8 +19,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math/big"
-	"runtime/debug"
 	"slices"
 	"time"
 
@@ -34,27 +31,12 @@ import (
 	cbasn1 "golang.org/x/crypto/cryptobyte/asn1"
 )
 
-// Version can be set at link time to override debug.BuildInfo.Main.Version,
-// which is "(devel)" when building from within the module. See
-// golang.org/issue/29814 and golang.org/issue/29228.
-var Version string
-
-func init() {
-	if Version != "" {
-		return
-	}
-	if buildInfo, ok := debug.ReadBuildInfo(); ok {
-		Version = buildInfo.Main.Version
-		return
-	}
-	Version = "(unknown version)"
-}
-
 // setupYK implements "yubikey-agent -setup": it connects to the YubiKey (using
 // a shared connection so the agent may remain running), optionally resets it,
-// and runs runSetup. Transactions are released while waiting for user input.
+// and runs runSetup. If weak is true, setup also provisions a 256-bit
+// compatibility key. Transactions are released while waiting for user input.
 // Returned errors are formatted for direct display to the user.
-func setupYK(client *piv.Client, reset bool, in io.Reader, out io.Writer, readPIN func() ([]byte, error)) error {
+func setupYK(client *piv.Client, reset, weak bool, in io.Reader, out io.Writer, readPIN func() ([]byte, error)) error {
 	yk, err := openYK(client, piv.Shared)
 	if err != nil {
 		return fmt.Errorf("Failed to connect to the YubiKey: %w", err)
@@ -67,7 +49,7 @@ func setupYK(client *piv.Client, reset bool, in io.Reader, out io.Writer, readPI
 			return err
 		}
 	}
-	return runSetup(yk, out, readPIN)
+	return runSetup(yk, weak, out, readPIN)
 }
 
 // runReset reads confirmation from in and resets the YubiKey's PIV applet.
@@ -108,6 +90,12 @@ func errDefault(what string) error {
 var errManagementKey = errors.New("‼️  Setup can't work with this YubiKey: the management key is not the default and is not PIN protected.\n" +
 	"\n" + wipeAdvice)
 
+// TODO(filippo): write this text.
+var errNoRoom = errors.New("‼️  This YubiKey has no free slot for a new key\n" +
+	"\n" + wipeAdvice)
+
+// TODO(filippo): write this text.
+var errNoKeys = errors.New("‼️  This YubiKey can't hold any of the keys that yubikey-agent uses")
 var errBlocked = errors.New("‼️  The PIN of this YubiKey is blocked after too many wrong tries\n" +
 	"\n" +
 	"Unblock it with the PUK, which setup made the same as the PIN:\n" +
@@ -117,100 +105,209 @@ var errBlocked = errors.New("‼️  The PIN of this YubiKey is blocked after to
 type setupState int
 
 const (
-	setupNew     setupState = iota // default management key, empty slot 9a
+	setupNew     setupState = iota // default management key; needs full setup
 	setupDone                      // already configured, nothing to add
-	setupPartial                   // PIN-protected management key with missing key or pivman flag
+	setupPartial                   // PIN-protected management key with missing keys or pivman flag
 )
 
-func getPublicKey(yk *piv.YubiKey, slot piv.Slot) (ssh.PublicKey, error) {
-	cert, err := yk.Certificate(slot)
-	if err != nil {
-		return nil, fmt.Errorf("could not get public key: %w", err)
-	}
-	switch cert.PublicKey.(type) {
-	case *ecdsa.PublicKey:
-	case *rsa.PublicKey:
-	default:
-		return nil, fmt.Errorf("unexpected public key type: %T", cert.PublicKey)
-	}
-	pk, err := ssh.NewPublicKey(cert.PublicKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to process public key: %w", err)
-	}
-	return pk, nil
-}
-
 // inspect determines what setup needs to do using only unauthenticated reads,
-// also returning slot 9a's public key if present. Must be called inside a
+// also returning any usable keys already on the card. Must be called inside a
 // transaction.
-func inspect(yk *piv.YubiKey) (setupState, ssh.PublicKey, error) {
+func inspect(yk *piv.YubiKey, weak bool) (setupState, []*cardKey, error) {
 	marked, err := yk.ManagementKeyStored()
 	if err != nil {
 		return 0, nil, fmt.Errorf("Failed to read the YubiKey Manager data: %w", err)
 	}
-	cert, err := yk.Certificate(piv.SlotAuthentication)
-	if err == nil {
-		key, err := getPublicKey(yk, piv.SlotAuthentication)
-		if err != nil {
-			return 0, nil, fmt.Errorf("Failed to read the key in the authentication slot: %w", err)
-		}
-		// Earlier versions of yubikey-agent stored the management key in
-		// PIN-protected metadata without setting the pivman flag.
-		if !marked && slices.Equal(cert.Issuer.Organization, []string{"yubikey-agent"}) {
-			return setupPartial, key, nil
-		}
-		return setupDone, key, nil
+	keys, err := cardKeys(yk)
+	if err != nil {
+		return 0, nil, fmt.Errorf("Failed to read the keys of the YubiKey: %w", err)
 	}
-	if !errors.Is(err, piv.ErrNotFound) {
-		return 0, nil, fmt.Errorf("Failed to access authentication slot: %w", err)
+	// Earlier versions of yubikey-agent stored the management key in
+	// PIN-protected metadata without setting the pivman flag.
+	unmarked := !marked && slices.ContainsFunc(keys, func(k *cardKey) bool {
+		return ownCertificate(k.cert)
+	})
+	next := newKeySet(keys).next(weak)
+	if next == "" {
+		return setupDone, keys, nil
 	}
-	if hasKey, _ := slotHasKey(yk, piv.SlotAuthentication); hasKey {
-		return 0, nil, errors.New("‼️  This YubiKey already has a key in slot 9a, with no certificate\n" +
-			"\n" +
-			"yubikey-agent can't use that key, and setup would replace it.\n" +
-			"\n" + wipeAdvice)
+	if _, err := freeSlot(yk, next); err != nil {
+		return 0, nil, err
+	}
+	if marked || unmarked {
+		return setupPartial, keys, nil
 	}
 	// Probing the default management key does not consume any retry counter.
 	err = yk.AuthenticateManagementKey(piv.DefaultManagementKey)
 	switch {
 	case err == nil:
-		return setupNew, nil, nil
+		return setupNew, keys, nil
 	case !errors.Is(err, piv.ErrSecurityStatus):
 		return 0, nil, fmt.Errorf("Failed to check the Management Key: %w", err)
-	case marked:
-		return setupPartial, nil, nil
 	default:
 		return 0, nil, errManagementKey
 	}
 }
 
+// keySet tracks which SSH key types are already on a YubiKey and which are
+// known to be unsupported by its firmware.
+type keySet struct {
+	has         map[string]bool
+	unsupported map[string]bool
+	mldsa       bool // true if a hybrid key has its ML-DSA component in the slot
+}
+
+func newKeySet(keys []*cardKey) *keySet {
+	s := &keySet{has: make(map[string]bool), unsupported: make(map[string]bool)}
+	made := false
+	for _, k := range keys {
+		s.has[k.public.Type()] = true
+		if _, ok := k.cert.PublicKey.(*mldsa.PublicKey); ok {
+			s.mldsa = true
+		}
+		// Retired-slot certificates belong to yubikey-agent (filtered by cardKeys).
+		if k.slot != piv.SlotAuthentication {
+			made = true
+		}
+	}
+	// Discovering unsupported algorithms requires trying GenerateKey (which
+	// needs the PIN). Because setup always attempts ssh-mldsa44-ed25519 first,
+	// a card that has other setup keys without it cannot support it.
+	if made && !s.has[ssh.KeyAlgoMLDSA44Ed25519] {
+		s.unsupported[ssh.KeyAlgoMLDSA44Ed25519] = true
+	}
+	return s
+}
+
+// next returns the next SSH key type for setup to provision, or "" if the
+// YubiKey already has every key it can hold (including a 256-bit compatibility
+// key when weak is true).
+//
+// Setup provisions:
+//   - ssh-mldsa44-ed25519 (if the YubiKey supports Ed25519 or ML-DSA-44)
+//   - ssh-mldsa87-p384 (unless the YubiKey supports ML-DSA natively, in which
+//     case ssh-mldsa44-ed25519 already has its PQ component in hardware)
+//   - ecdsa-sha2-nistp384
+//   - when weak is true: ssh-ed25519, or ecdsa-sha2-nistp256 if Ed25519 is
+//     unsupported (an existing slot 9a key from an older setup counts)
+func (s *keySet) next(weak bool) string {
+	missing := func(keyType string) bool {
+		return !s.has[keyType] && !s.unsupported[keyType]
+	}
+	switch {
+	// Attempt ssh-mldsa44-ed25519 first: it detects native ML-DSA support and
+	// lets newKeySet infer lack of support without a PIN.
+	case missing(ssh.KeyAlgoMLDSA44Ed25519):
+		return ssh.KeyAlgoMLDSA44Ed25519
+	case !s.mldsa && missing(ssh.KeyAlgoMLDSA87P384):
+		return ssh.KeyAlgoMLDSA87P384
+	case missing(ssh.KeyAlgoECDSA384):
+		return ssh.KeyAlgoECDSA384
+	case !weak || s.has[ssh.KeyAlgoED25519] || s.has[ssh.KeyAlgoECDSA256]:
+		return ""
+	case missing(ssh.KeyAlgoED25519):
+		return ssh.KeyAlgoED25519
+	case missing(ssh.KeyAlgoECDSA256):
+		return ssh.KeyAlgoECDSA256
+	}
+	return ""
+}
+
+// freeSlot returns the first empty slot suitable for keyType: slot 9a first
+// for 256-bit compatibility keys (matching older yubikey-agent versions),
+// otherwise retired slots 0x82-0x95. Slots holding an uncertificated key are
+// skipped on firmware >= 5.3; older firmware cannot detect them. Must be
+// called inside a transaction.
+func freeSlot(yk *piv.YubiKey, keyType string) (piv.Slot, error) {
+	var slots []piv.Slot
+	if keyType == ssh.KeyAlgoED25519 || keyType == ssh.KeyAlgoECDSA256 {
+		slots = append(slots, piv.SlotAuthentication)
+	}
+	for key := uint32(0x82); key <= 0x95; key++ {
+		slot, _ := piv.RetiredKeyManagementSlot(key)
+		slots = append(slots, slot)
+	}
+	for _, slot := range slots {
+		_, err := yk.Certificate(slot)
+		switch {
+		case errors.Is(err, piv.ErrNotFound):
+		case err == nil, errors.Is(err, piv.ErrInvalidCertificate):
+			continue
+		default:
+			return piv.Slot{}, fmt.Errorf("Failed to read slot %v: %w", slot, err)
+		}
+		if hasKey, _ := slotHasKey(yk, slot); hasKey {
+			continue
+		}
+		return slot, nil
+	}
+	return piv.Slot{}, errNoRoom
+}
+
+// addKeys provisions any missing keys on yk and returns all keys served by the
+// agent. Must be called inside a transaction with the PIN verified.
+func addKeys(yk *piv.YubiKey, managementKey []byte, weak bool) ([]*cardKey, error) {
+	unsupported := make(map[string]bool)
+	made := make(map[string]bool)
+	for {
+		keys, err := cardKeys(yk)
+		if err != nil {
+			return nil, fmt.Errorf("Failed to read the keys of the YubiKey: %w", err)
+		}
+		set := newKeySet(keys)
+		maps.Copy(set.unsupported, unsupported)
+		keyType := set.next(weak)
+		switch {
+		case keyType == "" && len(keys) == 0:
+			return nil, errNoKeys
+		case keyType == "":
+			return keys, nil
+		case made[keyType]:
+			return nil, fmt.Errorf("Failed to read the new %s key", keyType)
+		}
+		slot, err := freeSlot(yk, keyType)
+		if err != nil {
+			return nil, err
+		}
+		_, err = makeKey(yk, managementKey, slot, keyType)
+		switch {
+		case errors.Is(err, errors.ErrUnsupported):
+			unsupported[keyType] = true
+		case err != nil:
+			return nil, err
+		default:
+			made[keyType] = true
+		}
+	}
+}
+
 // runSetup configures a new YubiKey, completes a partially set up YubiKey
-// (adding only what is missing without changing existing credentials or keys),
-// or prints the public key of an already configured YubiKey.
-func runSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) error {
+// (adding only missing keys and the pivman flag without changing existing
+// credentials or keys), or prints the public keys of an already configured
+// YubiKey.
+func runSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte, error)) error {
 	if _, err := beginYK(yk); err != nil {
 		return fmt.Errorf("Failed to access the YubiKey: %w", err)
 	}
-	state, sshKey, err := inspect(yk)
+	state, keys, err := inspect(yk, weak)
 	yk.End()
 	if err != nil {
 		return err
 	}
 
-	isNew := sshKey == nil
+	isNew := len(keys) == 0
 	switch state {
 	case setupDone:
 		fmt.Fprintln(out, "✅ This YubiKey is already set up.")
 		fmt.Fprintln(out, "")
-		fmt.Fprintln(out, "🔑 Here's your SSH public key:")
-		out.Write(ssh.MarshalAuthorizedKey(sshKey))
+		printKeys(out, keys, false)
 		return nil
 	case setupPartial:
-		if sshKey, err = completeSetup(yk, out, readPIN, sshKey); err != nil {
+		if keys, err = completeSetup(yk, weak, out, readPIN); err != nil {
 			return err
 		}
 	case setupNew:
-		if sshKey, err = newSetup(yk, out, readPIN); err != nil {
+		if keys, err = newSetup(yk, weak, out, readPIN); err != nil {
 			return err
 		}
 	}
@@ -219,20 +316,37 @@ func runSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) er
 	fmt.Fprintln(out, "✅ Done! This YubiKey is secured and ready to go.")
 	fmt.Fprintln(out, "🤏 When the YubiKey blinks, touch it to authorize the login.")
 	fmt.Fprintln(out, "")
-	if isNew {
-		fmt.Fprintln(out, "🔑 Here's your new shiny SSH public key:")
-	} else {
-		fmt.Fprintln(out, "🔑 Here's your SSH public key:")
-	}
-	out.Write(ssh.MarshalAuthorizedKey(sshKey))
+	printKeys(out, keys, isNew)
 	fmt.Fprintln(out, "")
 	fmt.Fprintln(out, "Next steps: ensure yubikey-agent is running via launchd/systemd/...,")
 	fmt.Fprintln(out, `set the SSH_AUTH_SOCK environment variable, and test with "ssh-add -L"`)
 	return nil
 }
 
-func newSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) (ssh.PublicKey, error) {
+// printKeys writes keys to out in agent order (strongest first). isNew is true
+// when setup generated all of them.
+//
+// TODO(filippo): write the text for several keys (install the first one that
+// the server supports), for the keys that this run of setup added, and for
+// the key of an older yubikey-agent being the weakest. The line for several
+// keys is a placeholder.
+func printKeys(out io.Writer, keys []*cardKey, isNew bool) {
+	switch {
+	case len(keys) > 1:
+		fmt.Fprintln(out, "🔑 Here are your SSH public keys, strongest first:")
+	case isNew:
+		fmt.Fprintln(out, "🔑 Here's your new shiny SSH public key:")
+	default:
+		fmt.Fprintln(out, "🔑 Here's your SSH public key:")
+	}
+	for _, k := range keys {
+		out.Write(ssh.MarshalAuthorizedKey(k.public))
+	}
+}
+
+func newSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte, error)) ([]*cardKey, error) {
 	fmt.Fprintln(out, "🔐 The PIN is up to 8 numbers, letters, or symbols. Not just numbers!")
+	// TODO(filippo): this line is about one key.
 	fmt.Fprintln(out, "❌ The key will be lost if the PIN and PUK are locked after 3 incorrect tries.")
 	fmt.Fprintln(out, "")
 	fmt.Fprint(out, "Choose a new PIN/PUK: ")
@@ -285,12 +399,16 @@ func newSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) (s
 	if err := yk.SetPUK(piv.DefaultPUK, string(pin)); err != nil {
 		return nil, errDefault("PUK")
 	}
-	return generateKey(yk, key)
+	// Verify the new PIN so addKeys can seal hybrid stored keys.
+	if err := yk.VerifyPIN(string(pin)); err != nil {
+		return nil, fmt.Errorf("Failed to verify the new PIN: %w", err)
+	}
+	return addKeys(yk, key, weak)
 }
 
-// completeSetup prompts for the PIN to read the stored management key and adds
-// whatever is missing (the pivman flag and/or the slot 9a key if sshKey is nil).
-func completeSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error), sshKey ssh.PublicKey) (ssh.PublicKey, error) {
+// completeSetup prompts for the PIN to read the stored management key, sets
+// the pivman flag, and provisions any missing keys.
+func completeSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte, error)) ([]*cardKey, error) {
 	fmt.Fprintln(out, "🔐 This YubiKey is partially set up.")
 	fmt.Fprintln(out, "To complete setup, enter the PIN or Ctrl-C to stop (no keys will be deleted).")
 	fmt.Fprintln(out, "")
@@ -351,34 +469,9 @@ func completeSetup(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error
 		if err := yk.SetManagementKeyStored(key); err != nil {
 			return nil, fmt.Errorf("Failed to update the YubiKey Manager data: %w", err)
 		}
-		if sshKey != nil {
-			return sshKey, nil
-		}
-		return generateKey(yk, key)
+		// Metadata already verified the PIN on this connection.
+		return addKeys(yk, key, weak)
 	}
-}
-
-func generateKey(yk *piv.YubiKey, managementKey []byte) (ssh.PublicKey, error) {
-	pub, err := yk.GenerateKey(managementKey, piv.SlotAuthentication, piv.Key{
-		Algorithm:   piv.AlgorithmEC256,
-		PINPolicy:   piv.PINPolicyOnce,
-		TouchPolicy: keyTouchPolicy,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("Failed to generate key: %w", err)
-	}
-	cert, err := newCertificate(pub)
-	if err != nil {
-		return nil, err
-	}
-	if err := yk.SetCertificate(managementKey, piv.SlotAuthentication, cert); err != nil {
-		return nil, fmt.Errorf("Failed to store certificate: %w", err)
-	}
-	sshKey, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		return nil, fmt.Errorf("Failed to generate public key: %w", err)
-	}
-	return sshKey, nil
 }
 
 // keyTouchPolicy is the touch policy for newly generated keys. Hardware tests
@@ -553,40 +646,6 @@ func newUnsignedCertificate(pub crypto.PublicKey, extensions ...pkix.Extension) 
 		return nil, fmt.Errorf("Failed to generate certificate: %w", err)
 	}
 	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		return nil, fmt.Errorf("Failed to parse certificate: %w", err)
-	}
-	return cert, nil
-}
-
-// newCertificate creates a certificate holding pub, signed by a throwaway key,
-// so the agent can read the slot's public key from the YubiKey.
-func newCertificate(pub crypto.PublicKey) (*x509.Certificate, error) {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, fmt.Errorf("Failed to generate parent key: %w", err)
-	}
-	parent := &x509.Certificate{
-		Subject: pkix.Name{
-			Organization:       []string{"yubikey-agent"},
-			OrganizationalUnit: []string{Version},
-		},
-		PublicKey: priv.Public(),
-	}
-	template := &x509.Certificate{
-		Subject: pkix.Name{
-			CommonName: "SSH key",
-		},
-		NotAfter:     time.Now().AddDate(42, 0, 0),
-		NotBefore:    time.Now(),
-		SerialNumber: randomSerialNumber(),
-		KeyUsage:     x509.KeyUsageKeyAgreement | x509.KeyUsageDigitalSignature,
-	}
-	certBytes, err := x509.CreateCertificate(rand.Reader, template, parent, pub, priv)
-	if err != nil {
-		return nil, fmt.Errorf("Failed to generate certificate: %w", err)
-	}
-	cert, err := x509.ParseCertificate(certBytes)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to parse certificate: %w", err)
 	}

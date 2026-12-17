@@ -33,6 +33,41 @@ var hardwareTests = []struct {
 	{"HybridBroken", testHybridBroken},
 	{"OtherSlots", testOtherSlots},
 	{"MakeKey", testMakeKey},
+	{"SetupKeys", testSetupKeys},
+	{"SetupNewWeakKey", testSetupNewWeakKey},
+	{"SetupWeakKey", testSetupWeakKey},
+	{"SetupAgain", testSetupAgain},
+	{"SetupOlderVersion", testSetupOlderVersion},
+	{"SetupOtherTool", testSetupOtherTool},
+	{"SetupInterrupted", testSetupInterrupted},
+	{"SetupKeyNoCertificate", testSetupKeyNoCertificate},
+}
+
+// serialBackend reads the YubiKey serial number on every Connect to satisfy
+// hwtest's write guard, since setup itself does not query the serial.
+type serialBackend struct {
+	piv.Backend
+}
+
+func (b serialBackend) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
+	c, err := b.Backend.Connect(reader, mode)
+	if err != nil {
+		return nil, err
+	}
+	// PIV supports GET SERIAL from firmware 5.0; the OTP applet supports it on
+	// all firmware versions.
+	for _, cmd := range [][]byte{
+		{0x00, 0xa4, 0x04, 0x00, 0x05, 0xa0, 0x00, 0x00, 0x03, 0x08},
+		{0x00, 0xf8, 0x00, 0x00},
+		{0x00, 0xa4, 0x04, 0x00, 0x08, 0xa0, 0x00, 0x00, 0x05, 0x27, 0x20, 0x01, 0x01},
+		{0x00, 0x01, 0x10, 0x00},
+	} {
+		if _, err := c.Transmit(cmd); err != nil {
+			c.Close(piv.LeaveCard)
+			return nil, err
+		}
+	}
+	return c, nil
 }
 
 // TestHardwareKeys runs hardwareTests against each connected test key,
@@ -49,7 +84,7 @@ func TestHardwareKeys(t *testing.T) {
 				log.SetOutput(io.MultiWriter(t.Output(), logWriter{e}))
 				t.Cleanup(func() { log.SetOutput(os.Stderr) })
 				e.agent = &Agent{
-					client: piv.Client{Backend: k.Backend()},
+					client: piv.Client{Backend: serialBackend{k.Backend()}},
 					prompt: e.prompt,
 					notify: e.notify,
 				}
