@@ -180,7 +180,8 @@ func TestSetupUnknownManagementKey(t *testing.T) {
 		asked := false
 		e.onSetupPIN = func() { asked = true }
 		out, err := e.typeSetup("hunter22", "hunter22")
-		const message = "Setup can't work with this YubiKey: the management key is not the default and is not PIN protected."
+		const message = "Setup can't work with this YubiKey: the management key\n" +
+			"is not the default and it is not PIN protected."
 		if err == nil || !strings.Contains(err.Error(), message) {
 			t.Errorf("setup: %v, want it to say that it can't get the management key\n%s", err, out)
 		}
