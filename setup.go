@@ -10,7 +10,9 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -26,6 +28,7 @@ import (
 	"time"
 
 	"filippo.io/yubikey-agent/internal/piv"
+	"filippo.io/yubikey-agent/internal/pivhybrid"
 	"filippo.io/yubikey-agent/internal/ssh"
 	"golang.org/x/crypto/cryptobyte"
 	cbasn1 "golang.org/x/crypto/cryptobyte/asn1"
@@ -374,6 +377,106 @@ func generateKey(yk *piv.YubiKey, managementKey []byte) (ssh.PublicKey, error) {
 	sshKey, err := ssh.NewPublicKey(pub)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to generate public key: %w", err)
+	}
+	return sshKey, nil
+}
+
+// keyLayout describes how an SSH key type is represented on a YubiKey.
+type keyLayout struct {
+	slot   piv.Algorithm
+	stored func() (crypto.Signer, error) // nil for non-hybrid keys
+}
+
+func newStoredMLDSA(params mldsa.Parameters) func() (crypto.Signer, error) {
+	return func() (crypto.Signer, error) { return mldsa.GenerateKey(params) }
+}
+
+func newStoredEd25519() (crypto.Signer, error) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	return key, err
+}
+
+// keyLayouts maps each SSH key type supported by setup to its candidate
+// layouts in preference order (putting ML-DSA in the slot when the YubiKey
+// supports it, and falling back to storing it in piv-data).
+var keyLayouts = map[string][]keyLayout{
+	ssh.KeyAlgoMLDSA87P384: {
+		{piv.AlgorithmEC384, newStoredMLDSA(mldsa.MLDSA87())},
+	},
+	ssh.KeyAlgoMLDSA44Ed25519: {
+		{piv.AlgorithmMLDSA44, newStoredEd25519},
+		{piv.AlgorithmEd25519, newStoredMLDSA(mldsa.MLDSA44())},
+	},
+	ssh.KeyAlgoECDSA384: {{slot: piv.AlgorithmEC384}},
+	ssh.KeyAlgoED25519:  {{slot: piv.AlgorithmEd25519}},
+	ssh.KeyAlgoECDSA256: {{slot: piv.AlgorithmEC256}},
+}
+
+// makeKey generates a key of SSH type keyType in an empty slot (PINPolicyOnce,
+// TouchPolicyAlways) and returns its SSH public key. If the YubiKey does not
+// support keyType, the returned error wraps [errors.ErrUnsupported] and
+// nothing is written.
+//
+// Must be called inside a transaction with the PIN verified (needed to seal
+// the stored half of a hybrid key).
+func makeKey(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, keyType string) (ssh.PublicKey, error) {
+	layouts := keyLayouts[keyType]
+	if len(layouts) == 0 {
+		return nil, fmt.Errorf("Setup doesn't make keys of type %s", keyType)
+	}
+	const policy = piv.PINPolicyOnce
+	var layout keyLayout
+	var pub crypto.PublicKey
+	var err error
+	for _, layout = range layouts {
+		pub, err = yk.GenerateKey(managementKey, slot, piv.Key{
+			Algorithm:   layout.slot,
+			PINPolicy:   policy,
+			TouchPolicy: piv.TouchPolicyAlways,
+		})
+		if !errors.Is(err, errors.ErrUnsupported) {
+			break
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("Failed to generate key: %w", err)
+	}
+
+	var sshKey ssh.PublicKey
+	var extensions []pkix.Extension
+	if layout.stored != nil {
+		stored, err := layout.stored()
+		if err != nil {
+			return nil, fmt.Errorf("Failed to generate key: %w", err)
+		}
+		if err := pivhybrid.SetStoredKey(yk, managementKey, slot, pub, policy, stored); err != nil {
+			return nil, fmt.Errorf("Failed to store key: %w", err)
+		}
+		ext, err := pivhybrid.Extension(stored.Public())
+		if err != nil {
+			return nil, err
+		}
+		extensions = append(extensions, ext)
+		sshKey, err = compositePublicKey(pub, stored.Public())
+		if err != nil {
+			return nil, fmt.Errorf("Failed to generate public key: %w", err)
+		}
+	} else {
+		sshKey, err = ssh.NewPublicKey(pub)
+		if err != nil {
+			return nil, fmt.Errorf("Failed to generate public key: %w", err)
+		}
+	}
+
+	// Write the certificate last so the slot is not served before the stored
+	// key exists, and because YubiKey 4 cannot safely modify earlier objects
+	// after writing a large hybrid certificate.
+	cert, err := newUnsignedCertificate(pub, extensions...)
+	if err != nil {
+		return nil, err
+	}
+	if err := yk.SetCertificate(managementKey, slot, cert); err != nil {
+		return nil, fmt.Errorf("Failed to store certificate: %w", err)
 	}
 	return sshKey, nil
 }
