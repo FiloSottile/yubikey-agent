@@ -362,7 +362,7 @@ func generateKey(yk *piv.YubiKey, managementKey []byte) (ssh.PublicKey, error) {
 	pub, err := yk.GenerateKey(managementKey, piv.SlotAuthentication, piv.Key{
 		Algorithm:   piv.AlgorithmEC256,
 		PINPolicy:   piv.PINPolicyOnce,
-		TouchPolicy: piv.TouchPolicyAlways,
+		TouchPolicy: keyTouchPolicy,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("Failed to generate key: %w", err)
@@ -380,6 +380,10 @@ func generateKey(yk *piv.YubiKey, managementKey []byte) (ssh.PublicKey, error) {
 	}
 	return sshKey, nil
 }
+
+// keyTouchPolicy is the touch policy for newly generated keys. Hardware tests
+// override this to TouchPolicyNever so they can run unattended.
+var keyTouchPolicy = piv.TouchPolicyAlways
 
 // keyLayout describes how an SSH key type is represented on a YubiKey.
 type keyLayout struct {
@@ -413,7 +417,7 @@ var keyLayouts = map[string][]keyLayout{
 }
 
 // makeKey generates a key of SSH type keyType in an empty slot (PINPolicyOnce,
-// TouchPolicyAlways) and returns its SSH public key. If the YubiKey does not
+// keyTouchPolicy) and returns its SSH public key. If the YubiKey does not
 // support keyType, the returned error wraps [errors.ErrUnsupported] and
 // nothing is written.
 //
@@ -432,7 +436,7 @@ func makeKey(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, keyType strin
 		pub, err = yk.GenerateKey(managementKey, slot, piv.Key{
 			Algorithm:   layout.slot,
 			PINPolicy:   policy,
-			TouchPolicy: piv.TouchPolicyAlways,
+			TouchPolicy: keyTouchPolicy,
 		})
 		if !errors.Is(err, errors.ErrUnsupported) {
 			break

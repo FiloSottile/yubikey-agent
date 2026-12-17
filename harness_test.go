@@ -60,6 +60,9 @@ type env struct {
 	// and login.
 	agent *Agent
 
+	version piv.Version
+	serial  uint32
+
 	mu      sync.Mutex
 	logs    bytes.Buffer
 	pin     string   // PIN configured during setup
@@ -83,7 +86,7 @@ const cancel = "\x00cancel"
 // newEnv creates a test harness with a freshly reset, plugged-in fake YubiKey.
 func newEnv(t *testing.T, fw *fakeyk.Firmware) *env {
 	t.Helper()
-	e := &env{t: t, card: fakeyk.NewTest(t, fw, testSerial)}
+	e := &env{t: t, card: fakeyk.NewTest(t, fw, testSerial), version: fw.Version(), serial: testSerial}
 	log.SetOutput(io.MultiWriter(t.Output(), logWriter{e}))
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	e.agent = &Agent{
@@ -118,7 +121,7 @@ func (e *env) logged() string {
 
 // metadata reports whether the firmware supports GET METADATA (>= 5.3).
 func (e *env) metadata() bool {
-	v := e.card.Firmware().Version()
+	v := e.version
 	return v.Major > 5 || v.Major == 5 && v.Minor >= 3
 }
 
@@ -327,12 +330,26 @@ func (e *env) provision(pin piv.PINPolicy, touch piv.TouchPolicy) ssh.PublicKey 
 }
 
 func (e *env) ed25519() bool {
-	v := e.card.Firmware().Version()
+	v := e.version
 	return v.Major > 5 || v.Major == 5 && v.Minor >= 7
 }
 
 func (e *env) mldsa() bool {
-	return e.card.Firmware().Version().Major >= 6
+	return e.version.Major >= 6
+}
+
+// open opens an exclusive connection to the YubiKey for test setup.
+func (e *env) open() *piv.YubiKey {
+	e.t.Helper()
+	yk, err := openYK(&e.agent.client, piv.Exclusive)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	// Reading the serial satisfies hwtest's write guard on real hardware keys.
+	if serial, err := yk.Serial(); err == nil && serial != e.serial {
+		e.t.Fatalf("the YubiKey has serial number %d, want %d", serial, e.serial)
+	}
+	return yk
 }
 
 // keyKind describes a key type that addKey can provision.
@@ -363,8 +380,24 @@ var (
 	kindMLDSA44Ed25519Card = keyKind{"ssh-mldsa44-ed25519", piv.AlgorithmMLDSA44, storedEd25519, "ML-DSA-44"}
 )
 
-// hybrids returns the hybrid key kinds supported by the fake YubiKey, with
-// the largest certificate last.
+// touches returns the fake card's touch count, or 0 on real hardware.
+func (e *env) touches() int {
+	if e.card == nil {
+		return 0
+	}
+	return e.card.Touches()
+}
+
+// touchesPerSignature returns the expected touch count per signature.
+func (e *env) touchesPerSignature() int {
+	if e.card == nil || keyTouchPolicy == piv.TouchPolicyNever {
+		return 0
+	}
+	return 1
+}
+
+// hybrids returns the hybrid key kinds supported by the YubiKey, with the
+// largest certificate last.
 func (e *env) hybrids() []keyKind {
 	var kinds []keyKind
 	if e.mldsa() {
@@ -417,14 +450,11 @@ func compositeKey(t *testing.T, sshType string, a, b crypto.PublicKey) ssh.Publi
 }
 
 // addKey provisions a key of kind in slot (0x9a or a retired slot) using the
-// default PIN and management key with TouchPolicyAlways, returning its SSH
-// public key.
+// default PIN and management key with keyTouchPolicy, returning its SSH public
+// key.
 func (e *env) addKey(slot uint32, kind keyKind, pin piv.PINPolicy) ssh.PublicKey {
 	e.t.Helper()
-	yk, err := openYK(&e.agent.client, piv.Exclusive)
-	if err != nil {
-		e.t.Fatal(err)
-	}
+	yk := e.open()
 	// Reset the card to clear any PIN verification used while sealing.
 	defer yk.CloseWith(piv.ResetCard)
 	s := piv.SlotAuthentication
@@ -434,7 +464,7 @@ func (e *env) addKey(slot uint32, kind keyKind, pin piv.PINPolicy) ssh.PublicKey
 	pub, err := yk.GenerateKey(piv.DefaultManagementKey, s, piv.Key{
 		Algorithm:   kind.alg,
 		PINPolicy:   pin,
-		TouchPolicy: piv.TouchPolicyAlways,
+		TouchPolicy: keyTouchPolicy,
 	})
 	if err != nil {
 		e.t.Fatal(err)
@@ -508,8 +538,8 @@ func (e *env) otherProgram() *piv.YubiKey {
 func (e *env) prompt(serial uint32, retries int, wrong bool) (string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if serial != testSerial {
-		e.t.Errorf("the PIN prompt is for YubiKey #%d, want #%d", serial, testSerial)
+	if serial != e.serial {
+		e.t.Errorf("the PIN prompt is for YubiKey #%d, want #%d", serial, e.serial)
 	}
 	e.prompted = append(e.prompted, retries)
 	e.wrong = append(e.wrong, wrong)

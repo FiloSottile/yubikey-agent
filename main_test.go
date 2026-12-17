@@ -550,219 +550,213 @@ func TestAlwaysPINTries(t *testing.T) {
 	})
 }
 
-func TestHybridKeys(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		type key struct {
-			slot string
-			key  ssh.PublicKey
-		}
-		add := func(slot uint32, kind keyKind) key {
-			return key{fmt.Sprintf("%02x", slot), e.addKey(slot, kind, piv.PINPolicyOnce)}
-		}
-		// Provision weakest first in out-of-order slots to verify sorting.
-		p256 := add(0x9a, kindP256)
-		p384 := add(0x95, kindP384)
-		want := []key{p384, p256}
-		if e.ed25519() {
-			want = []key{p384, add(0x94, kindEd25519), p256}
-			want = append([]key{add(0x83, kindMLDSA44Ed25519)}, want...)
-		}
-		if e.mldsa() {
-			// Equal-rank keys preserve slot order.
-			want = slices.Insert(want, 1, add(0x85, kindMLDSA44Ed25519Card))
-		}
-		want = append([]key{add(0x84, kindMLDSA87P384)}, want...)
+func TestHybridKeys(t *testing.T) { eachFirmware(t, testHybridKeys) }
 
-		keys := e.keys()
-		if len(keys) != len(want) {
-			t.Fatalf("the agent lists %d keys, want %d", len(keys), len(want))
-		}
-		for i, k := range keys {
-			if k.Format != want[i].key.Type() || !bytes.Equal(k.Blob, want[i].key.Marshal()) {
-				t.Errorf("key %d is a %s key, want the %s key of slot %s", i, k.Format, want[i].key.Type(), want[i].slot)
-			}
-			if comment := fmt.Sprintf("YubiKey #%d PIV Slot %s", e.card.Serial(), want[i].slot); k.Comment != comment {
-				t.Errorf("key %d has comment %q, want %q", i, k.Comment, comment)
-			}
-		}
-		for _, k := range want {
-			touches := e.card.Touches()
-			if err := e.sign(k.key); err != nil {
-				t.Errorf("signature with the %s key of slot %s: %v", k.key.Type(), k.slot, err)
-			}
-			if got := e.card.Touches() - touches; got != 1 {
-				t.Errorf("a signature with the %s key of slot %s took %d touches, want 1", k.key.Type(), k.slot, got)
-			}
-		}
-		if got := e.prompts(); len(got) != 1 {
-			t.Errorf("the user was asked for the PIN %d times, want once", len(got))
-		}
+func testHybridKeys(t *testing.T, e *env) {
+	type key struct {
+		slot string
+		key  ssh.PublicKey
+	}
+	add := func(slot uint32, kind keyKind) key {
+		return key{fmt.Sprintf("%02x", slot), e.addKey(slot, kind, piv.PINPolicyOnce)}
+	}
+	// Provision weakest first in out-of-order slots to verify sorting.
+	p256 := add(0x9a, kindP256)
+	p384 := add(0x95, kindP384)
+	want := []key{p384, p256}
+	if e.ed25519() {
+		want = []key{p384, add(0x94, kindEd25519), p256}
+		want = append([]key{add(0x83, kindMLDSA44Ed25519)}, want...)
+	}
+	if e.mldsa() {
+		// Equal-rank keys preserve slot order.
+		want = slices.Insert(want, 1, add(0x85, kindMLDSA44Ed25519Card))
+	}
+	want = append([]key{add(0x84, kindMLDSA87P384)}, want...)
 
-		// Test full SSH login for key types supported by x/crypto/ssh.
-		for _, k := range want {
-			if k.key.Type() == ssh.KeyAlgoMLDSA87P384 {
-				continue
-			}
-			if err := e.login(k.key); err != nil {
-				t.Errorf("login with the %s key of slot %s: %v", k.key.Type(), k.slot, err)
-			}
+	keys := e.keys()
+	if len(keys) != len(want) {
+		t.Fatalf("the agent lists %d keys, want %d", len(keys), len(want))
+	}
+	for i, k := range keys {
+		if k.Format != want[i].key.Type() || !bytes.Equal(k.Blob, want[i].key.Marshal()) {
+			t.Errorf("key %d is a %s key, want the %s key of slot %s", i, k.Format, want[i].key.Type(), want[i].slot)
 		}
-	})
+		if comment := fmt.Sprintf("YubiKey #%d PIV Slot %s", e.serial, want[i].slot); k.Comment != comment {
+			t.Errorf("key %d has comment %q, want %q", i, k.Comment, comment)
+		}
+	}
+	for _, k := range want {
+		touches := e.touches()
+		if err := e.sign(k.key); err != nil {
+			t.Errorf("signature with the %s key of slot %s: %v", k.key.Type(), k.slot, err)
+		}
+		if got := e.touches() - touches; got != e.touchesPerSignature() {
+			t.Errorf("a signature with the %s key of slot %s took %d touches, want %d", k.key.Type(), k.slot, got, e.touchesPerSignature())
+		}
+	}
+	if got := e.prompts(); len(got) != 1 {
+		t.Errorf("the user was asked for the PIN %d times, want once", len(got))
+	}
+
+	// Test full SSH login for key types supported by x/crypto/ssh.
+	for _, k := range want {
+		if k.key.Type() == ssh.KeyAlgoMLDSA87P384 {
+			continue
+		}
+		if err := e.login(k.key); err != nil {
+			t.Errorf("login with the %s key of slot %s: %v", k.key.Type(), k.slot, err)
+		}
+	}
 }
 
-func TestHybridPINPolicies(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		kinds := e.hybrids()
-		var always, never []ssh.PublicKey
-		for i, kind := range kinds {
-			always = append(always, e.addKey(0x82+2*uint32(i), kind, piv.PINPolicyAlways))
-			never = append(never, e.addKey(0x83+2*uint32(i), kind, piv.PINPolicyNever))
-		}
-		for i, kind := range kinds {
-			prompts := len(e.prompts())
-			for n := range 2 {
-				if err := e.sign(never[i]); err != nil {
-					t.Errorf("%s in the slot: signature %d with PIN policy never: %v", kind.inSlot, n+1, err)
-				}
-			}
-			if got := len(e.prompts()) - prompts; got != 0 {
-				t.Errorf("%s in the slot: the user was asked for the PIN %d times for a key with PIN policy never", kind.inSlot, got)
-			}
-			for n := range 2 {
-				if err := e.sign(always[i]); err != nil {
-					t.Errorf("%s in the slot: signature %d with PIN policy always: %v", kind.inSlot, n+1, err)
-				}
-			}
-			if got := len(e.prompts()) - prompts; got != 2 {
-				t.Errorf("%s in the slot: the user was asked for the PIN %d times for two signatures with PIN policy always", kind.inSlot, got)
+func TestHybridPINPolicies(t *testing.T) { eachFirmware(t, testHybridPINPolicies) }
+
+func testHybridPINPolicies(t *testing.T, e *env) {
+	kinds := e.hybrids()
+	var always, never []ssh.PublicKey
+	for i, kind := range kinds {
+		always = append(always, e.addKey(0x82+2*uint32(i), kind, piv.PINPolicyAlways))
+		never = append(never, e.addKey(0x83+2*uint32(i), kind, piv.PINPolicyNever))
+	}
+	for i, kind := range kinds {
+		prompts := len(e.prompts())
+		for n := range 2 {
+			if err := e.sign(never[i]); err != nil {
+				t.Errorf("%s in the slot: signature %d with PIN policy never: %v", kind.inSlot, n+1, err)
 			}
 		}
-	})
+		if got := len(e.prompts()) - prompts; got != 0 {
+			t.Errorf("%s in the slot: the user was asked for the PIN %d times for a key with PIN policy never", kind.inSlot, got)
+		}
+		for n := range 2 {
+			if err := e.sign(always[i]); err != nil {
+				t.Errorf("%s in the slot: signature %d with PIN policy always: %v", kind.inSlot, n+1, err)
+			}
+		}
+		if got := len(e.prompts()) - prompts; got != 2 {
+			t.Errorf("%s in the slot: the user was asked for the PIN %d times for two signatures with PIN policy always", kind.inSlot, got)
+		}
+	}
 }
 
-func TestHybridBroken(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		var good []ssh.PublicKey
-		broken := make(map[string]bool)
-		for i, kind := range e.hybrids() {
-			base := 0x82 + 3*uint32(i)
-			yk, err := openYK(&e.agent.client, piv.Exclusive)
+func TestHybridBroken(t *testing.T) { eachFirmware(t, testHybridBroken) }
+
+func testHybridBroken(t *testing.T, e *env) {
+	var good []ssh.PublicKey
+	broken := make(map[string]bool)
+	for i, kind := range e.hybrids() {
+		base := 0x82 + 3*uint32(i)
+		yk := e.open()
+		if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+			t.Fatal(err)
+		}
+		// Slot base has a hybrid certificate with no stored key; slot
+		// base+1 has a stored key that doesn't match its certificate.
+		for n := range uint32(2) {
+			s := e.retired(base + n)
+			pub, err := yk.GenerateKey(piv.DefaultManagementKey, s, piv.Key{
+				Algorithm:   kind.alg,
+				PINPolicy:   piv.PINPolicyOnce,
+				TouchPolicy: keyTouchPolicy,
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
-				t.Fatal(err)
-			}
-			// Slot base has a hybrid certificate with no stored key; slot
-			// base+1 has a stored key that doesn't match its certificate.
-			for n := range uint32(2) {
-				s := e.retired(base + n)
-				pub, err := yk.GenerateKey(piv.DefaultManagementKey, s, piv.Key{
-					Algorithm:   kind.alg,
-					PINPolicy:   piv.PINPolicyOnce,
-					TouchPolicy: piv.TouchPolicyAlways,
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				named, err := kind.stored()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if n == 1 {
-					stored, err := kind.stored()
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := pivhybrid.SetStoredKey(yk, piv.DefaultManagementKey, s, pub, piv.PINPolicyOnce, stored); err != nil {
-						t.Fatal(err)
-					}
-				}
-				ext, err := pivhybrid.Extension(named.Public())
-				if err != nil {
-					t.Fatal(err)
-				}
-				cert, err := newUnsignedCertificate(pub, ext)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := yk.SetCertificate(piv.DefaultManagementKey, s, cert); err != nil {
-					t.Fatal(err)
-				}
-				broken[fmt.Sprintf("Slot %02x", base+n)] = true
-			}
-			yk.CloseWith(piv.ResetCard)
-			good = append(good, e.addKey(base+2, kind, piv.PINPolicyOnce))
-		}
-
-		listed := 0
-		for _, k := range e.keys() {
-			if !broken[k.Comment[len(k.Comment)-len("Slot 82"):]] {
-				continue
-			}
-			listed++
-			key, err := ssh.ParsePublicKey(k.Blob)
+			named, err := kind.stored()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := e.connect().Sign(key, make([]byte, 32)); err == nil {
-				t.Errorf("the agent signed with the broken hybrid key of %s", k.Comment)
+			if n == 1 {
+				stored, err := kind.stored()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := pivhybrid.SetStoredKey(yk, piv.DefaultManagementKey, s, pub, piv.PINPolicyOnce, stored); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-		if listed != len(broken) {
-			t.Errorf("the agent lists %d of the %d broken keys", listed, len(broken))
-		}
-		for _, key := range good {
-			if err := e.sign(key); err != nil {
-				t.Errorf("signature with a good %s key next to broken ones: %v", key.Type(), err)
+			ext, err := pivhybrid.Extension(named.Public())
+			if err != nil {
+				t.Fatal(err)
 			}
+			cert, err := newUnsignedCertificate(pub, ext)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := yk.SetCertificate(piv.DefaultManagementKey, s, cert); err != nil {
+				t.Fatal(err)
+			}
+			broken[fmt.Sprintf("Slot %02x", base+n)] = true
 		}
-	})
+		yk.CloseWith(piv.ResetCard)
+		good = append(good, e.addKey(base+2, kind, piv.PINPolicyOnce))
+	}
+
+	listed := 0
+	for _, k := range e.keys() {
+		if !broken[k.Comment[len(k.Comment)-len("Slot 82"):]] {
+			continue
+		}
+		listed++
+		key, err := ssh.ParsePublicKey(k.Blob)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.connect().Sign(key, make([]byte, 32)); err == nil {
+			t.Errorf("the agent signed with the broken hybrid key of %s", k.Comment)
+		}
+	}
+	if listed != len(broken) {
+		t.Errorf("the agent lists %d of the %d broken keys", listed, len(broken))
+	}
+	for _, key := range good {
+		if err := e.sign(key); err != nil {
+			t.Errorf("signature with a good %s key next to broken ones: %v", key.Type(), err)
+		}
+	}
 }
 
-func TestOtherSlots(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.addKey(0x83, kindP384, piv.PINPolicyOnce)
+func TestOtherSlots(t *testing.T) { eachFirmware(t, testOtherSlots) }
 
-		yk, err := openYK(&e.agent.client, piv.Exclusive)
-		if err != nil {
-			t.Fatal(err)
-		}
-		s82, _ := piv.RetiredKeyManagementSlot(0x82)
-		pub, err := yk.GenerateKey(piv.DefaultManagementKey, s82, piv.Key{
-			Algorithm:   piv.AlgorithmEC256,
-			PINPolicy:   piv.PINPolicyOnce,
-			TouchPolicy: piv.TouchPolicyAlways,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert, err := otherToolCertificate(pub)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := yk.SetCertificate(piv.DefaultManagementKey, s82, cert); err != nil {
-			t.Fatal(err)
-		}
-		// Also verify non-certificate data in a retired slot is ignored.
-		s84, _ := piv.RetiredKeyManagementSlot(0x84)
-		if err := yk.SetObject(piv.DefaultManagementKey, s84.Object, []byte("not a certificate")); err != nil {
-			t.Fatal(err)
-		}
-		yk.Close()
+func testOtherSlots(t *testing.T, e *env) {
+	key := e.addKey(0x83, kindP384, piv.PINPolicyOnce)
 
-		keys := e.keys()
-		if len(keys) != 1 || !bytes.Equal(keys[0].Blob, key.Marshal()) {
-			t.Errorf("the agent lists %d keys, want only its own", len(keys))
-		}
-		foreign, err := ssh.NewPublicKey(pub)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.connect().Sign(foreign, make([]byte, 32)); err == nil {
-			t.Error("the agent signed with the key of another tool")
-		}
+	yk := e.open()
+	s82, _ := piv.RetiredKeyManagementSlot(0x82)
+	pub, err := yk.GenerateKey(piv.DefaultManagementKey, s82, piv.Key{
+		Algorithm:   piv.AlgorithmEC256,
+		PINPolicy:   piv.PINPolicyOnce,
+		TouchPolicy: keyTouchPolicy,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := otherToolCertificate(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.SetCertificate(piv.DefaultManagementKey, s82, cert); err != nil {
+		t.Fatal(err)
+	}
+	// Also verify non-certificate data in a retired slot is ignored.
+	s84, _ := piv.RetiredKeyManagementSlot(0x84)
+	if err := yk.SetObject(piv.DefaultManagementKey, s84.Object, []byte("not a certificate")); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+
+	keys := e.keys()
+	if len(keys) != 1 || !bytes.Equal(keys[0].Blob, key.Marshal()) {
+		t.Errorf("the agent lists %d keys, want only its own", len(keys))
+	}
+	foreign, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.connect().Sign(foreign, make([]byte, 32)); err == nil {
+		t.Error("the agent signed with the key of another tool")
+	}
 }
 
 // TestOtherProgram verifies that another program can share the YubiKey with

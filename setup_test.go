@@ -449,77 +449,74 @@ func TestUnsignedCertificate(t *testing.T) {
 	}
 }
 
-func TestMakeKey(t *testing.T) {
+func TestMakeKey(t *testing.T) { eachFirmware(t, testMakeKey) }
+
+func testMakeKey(t *testing.T, e *env) {
 	// Use a long pseudo-version to verify hybrid certificates still fit on the YubiKey.
 	defer func(v string) { Version = v }(Version)
 	Version = "v0.1.7-0.20261217012152-0123456789ab+dirty"
 
-	eachFirmware(t, func(t *testing.T, e *env) {
-		e.mu.Lock()
-		e.pin = piv.DefaultPIN
-		e.mu.Unlock()
-		yk, err := openYK(&e.agent.client, piv.Exclusive)
+	e.mu.Lock()
+	e.pin = piv.DefaultPIN
+	e.mu.Unlock()
+	yk := e.open()
+	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	// Provision weakest first across consecutive retired slots.
+	var made []ssh.PublicKey
+	for i, keyType := range []string{
+		ssh.KeyAlgoECDSA256, ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA384,
+		ssh.KeyAlgoMLDSA44Ed25519, ssh.KeyAlgoMLDSA87P384,
+	} {
+		slot, _ := piv.RetiredKeyManagementSlot(0x82 + uint32(i))
+		key, err := makeKey(yk, piv.DefaultManagementKey, slot, keyType)
+		if needs := strings.Contains(keyType, "ed25519"); needs && !e.ed25519() {
+			if err == nil {
+				t.Errorf("makeKey(%s) worked on a YubiKey without Ed25519", keyType)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("makeKey(%s): %v", keyType, err)
+		}
+		if key.Type() != keyType {
+			t.Errorf("makeKey(%s) returned a %s key", keyType, key.Type())
+		}
+		cert, err := yk.Certificate(slot)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
-			t.Fatal(err)
+		if len(cert.Signature) != 0 {
+			t.Errorf("the certificate of the %s key is signed", keyType)
 		}
-		// Provision weakest first across consecutive retired slots.
-		var made []ssh.PublicKey
-		for i, keyType := range []string{
-			ssh.KeyAlgoECDSA256, ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA384,
-			ssh.KeyAlgoMLDSA44Ed25519, ssh.KeyAlgoMLDSA87P384,
-		} {
-			slot, _ := piv.RetiredKeyManagementSlot(0x82 + uint32(i))
-			key, err := makeKey(yk, piv.DefaultManagementKey, slot, keyType)
-			if needs := strings.Contains(keyType, "ed25519"); needs && !e.ed25519() {
-				if err == nil {
-					t.Errorf("makeKey(%s) worked on a YubiKey without Ed25519", keyType)
-				}
-				continue
-			}
-			if err != nil {
-				t.Fatalf("makeKey(%s): %v", keyType, err)
-			}
-			if key.Type() != keyType {
-				t.Errorf("makeKey(%s) returned a %s key", keyType, key.Type())
-			}
-			cert, err := yk.Certificate(slot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(cert.Signature) != 0 {
-				t.Errorf("the certificate of the %s key is signed", keyType)
-			}
-			// On firmware with ML-DSA, ML-DSA-44 should be the slot key.
-			if _, inSlot := cert.PublicKey.(*mldsa.PublicKey); inSlot != (e.mldsa() && keyType == ssh.KeyAlgoMLDSA44Ed25519) {
-				t.Errorf("the %s key has a %T in the slot", keyType, cert.PublicKey)
-			}
-			made = append(made, key)
+		// On firmware with ML-DSA, ML-DSA-44 should be the slot key.
+		if _, inSlot := cert.PublicKey.(*mldsa.PublicKey); inSlot != (e.mldsa() && keyType == ssh.KeyAlgoMLDSA44Ed25519) {
+			t.Errorf("the %s key has a %T in the slot", keyType, cert.PublicKey)
 		}
-		yk.CloseWith(piv.ResetCard)
+		made = append(made, key)
+	}
+	yk.CloseWith(piv.ResetCard)
 
-		keys := e.keys()
-		if len(keys) != len(made) {
-			t.Fatalf("the agent lists %d keys, want the %d that makeKey returned", len(keys), len(made))
+	keys := e.keys()
+	if len(keys) != len(made) {
+		t.Fatalf("the agent lists %d keys, want the %d that makeKey returned", len(keys), len(made))
+	}
+	// The agent sorts keys strongest first.
+	slices.Reverse(made)
+	for i, key := range made {
+		if !bytes.Equal(keys[i].Blob, key.Marshal()) {
+			t.Errorf("key %d of the agent is a %s key, want the %s key that makeKey returned", i, keys[i].Format, key.Type())
 		}
-		// The agent sorts keys strongest first.
-		slices.Reverse(made)
-		for i, key := range made {
-			if !bytes.Equal(keys[i].Blob, key.Marshal()) {
-				t.Errorf("key %d of the agent is a %s key, want the %s key that makeKey returned", i, keys[i].Format, key.Type())
-			}
-			touches := e.card.Touches()
-			if err := e.sign(key); err != nil {
-				t.Errorf("signature with the %s key: %v", key.Type(), err)
-			}
-			if got := e.card.Touches() - touches; got != 1 {
-				t.Errorf("a signature with the %s key took %d touches, want 1", key.Type(), got)
-			}
+		touches := e.touches()
+		if err := e.sign(key); err != nil {
+			t.Errorf("signature with the %s key: %v", key.Type(), err)
 		}
-		if got := e.prompts(); len(got) != 1 {
-			t.Errorf("the user was asked for the PIN %d times, want once", len(got))
+		if got := e.touches() - touches; got != e.touchesPerSignature() {
+			t.Errorf("a signature with the %s key took %d touches, want %d", key.Type(), got, e.touchesPerSignature())
 		}
-	})
+	}
+	if got := e.prompts(); len(got) != 1 {
+		t.Errorf("the user was asked for the PIN %d times, want once", len(got))
+	}
 }
