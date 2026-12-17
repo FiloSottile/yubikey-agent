@@ -87,15 +87,15 @@ func errDefault(what string) error {
 		"\n" + wipeAdvice)
 }
 
-var errManagementKey = errors.New("‼️  Setup can't work with this YubiKey: the management key is not the default and is not PIN protected.\n" +
+var errManagementKey = errors.New("‼️  Setup can't work with this YubiKey: the management key\n" +
+	"is not the default and it is not PIN protected.\n" +
 	"\n" + wipeAdvice)
 
-// TODO(filippo): write this text.
-var errNoRoom = errors.New("‼️  This YubiKey has no free slot for a new key\n" +
+var errNoRoom = errors.New("‼️  This YubiKey has no free slots for new keys!\n" +
 	"\n" + wipeAdvice)
 
-// TODO(filippo): write this text.
-var errNoKeys = errors.New("‼️  This YubiKey can't hold any of the keys that yubikey-agent uses")
+var errNoKeys = errors.New("‼️  This YubiKey doesn't support any of the keys that yubikey-agent uses")
+
 var errBlocked = errors.New("‼️  The PIN of this YubiKey is blocked after too many wrong tries\n" +
 	"\n" +
 	"Unblock it with the PUK, which setup made the same as the PIN:\n" +
@@ -295,12 +295,11 @@ func runSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte,
 		return err
 	}
 
-	isNew := len(keys) == 0
 	switch state {
 	case setupDone:
 		fmt.Fprintln(out, "✅ This YubiKey is already set up.")
 		fmt.Fprintln(out, "")
-		printKeys(out, keys, false)
+		printKeys(out, keys)
 		return nil
 	case setupPartial:
 		if keys, err = completeSetup(yk, weak, out, readPIN); err != nil {
@@ -316,38 +315,60 @@ func runSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte,
 	fmt.Fprintln(out, "✅ Done! This YubiKey is secured and ready to go.")
 	fmt.Fprintln(out, "🤏 When the YubiKey blinks, touch it to authorize the login.")
 	fmt.Fprintln(out, "")
-	printKeys(out, keys, isNew)
+	printKeys(out, keys)
 	fmt.Fprintln(out, "")
 	fmt.Fprintln(out, "Next steps: ensure yubikey-agent is running via launchd/systemd/...,")
 	fmt.Fprintln(out, `set the SSH_AUTH_SOCK environment variable, and test with "ssh-add -L"`)
 	return nil
 }
 
-// printKeys writes keys to out in agent order (strongest first). isNew is true
-// when setup generated all of them.
-//
-// TODO(filippo): write the text for several keys (install the first one that
-// the server supports), for the keys that this run of setup added, and for
-// the key of an older yubikey-agent being the weakest. The line for several
-// keys is a placeholder.
-func printKeys(out io.Writer, keys []*cardKey, isNew bool) {
-	switch {
-	case len(keys) > 1:
-		fmt.Fprintln(out, "🔑 Here are your SSH public keys, strongest first:")
-	case isNew:
-		fmt.Fprintln(out, "🔑 Here's your new shiny SSH public key:")
-	default:
-		fmt.Fprintln(out, "🔑 Here's your SSH public key:")
-	}
+// printKeys writes keys to out in agent order (strongest first).
+func printKeys(out io.Writer, keys []*cardKey) {
+	fmt.Fprintln(out, "🔑 Here are your SSH public keys, strongest first.")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "🥲 We have to give you more than one, because many servers")
+	fmt.Fprintln(out, "don't support the more secure one(s) yet.")
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, "🪜 Try each one in order until you find one that works.")
+	fmt.Fprintln(out, "")
+	otherHybrid := slices.ContainsFunc(keys, func(k *cardKey) bool {
+		return k.public.Type() == ssh.KeyAlgoMLDSA44Ed25519
+	})
 	for _, k := range keys {
+		switch k.public.Type() {
+		case ssh.KeyAlgoMLDSA87P384:
+			if otherHybrid {
+				fmt.Fprintln(out, "A post-quantum hybrid key, with a stronger hardware-protected half (OpenSSH 10.7+):")
+			} else {
+				fmt.Fprintln(out, "A post-quantum hybrid key (OpenSSH 10.7+):")
+			}
+		case ssh.KeyAlgoMLDSA44Ed25519:
+			if _, ok := k.cert.PublicKey.(*mldsa.PublicKey); ok {
+				// The ML-DSA half is in hardware (so we did not generate the mldsa87-p384 one).
+				fmt.Fprintln(out, "A post-quantum key (OpenSSH 10.6+):")
+			} else {
+				fmt.Fprintln(out, "A post-quantum hybrid key, with a weak hardware-protected half (OpenSSH 10.6+):")
+			}
+		case ssh.KeyAlgoECDSA384:
+			fmt.Fprintln(out, "A P-384 key, for servers that don't support post-quantum keys:")
+		case ssh.KeyAlgoED25519:
+			fmt.Fprintln(out, "A weak Ed25519 compatibility key, which you should avoid:")
+		case ssh.KeyAlgoECDSA256:
+			fmt.Fprintln(out, "A weak P-256 compatibility key, which you should avoid:")
+		default:
+			fmt.Fprintf(out, "A custom %s key (you know what you did):\n", k.public.Type())
+		}
 		out.Write(ssh.MarshalAuthorizedKey(k.public))
+		fmt.Fprintln(out, "")
 	}
+	fmt.Fprintln(out, "🙅 Don't add *all* of them to the same server.")
+	fmt.Fprintln(out, "🥇 Only the first that works!")
+	fmt.Fprintln(out, "(Note that ssh-copy-id adds all available keys by default.)")
 }
 
 func newSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte, error)) ([]*cardKey, error) {
 	fmt.Fprintln(out, "🔐 The PIN is up to 8 numbers, letters, or symbols. Not just numbers!")
-	// TODO(filippo): this line is about one key.
-	fmt.Fprintln(out, "❌ The key will be lost if the PIN and PUK are locked after 3 incorrect tries.")
+	fmt.Fprintln(out, "❌ The keys will be lost if the PIN and PUK are locked after 3 incorrect tries.")
 	fmt.Fprintln(out, "")
 	fmt.Fprint(out, "Choose a new PIN/PUK: ")
 	pin, err := readPIN()
