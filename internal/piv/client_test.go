@@ -91,6 +91,7 @@ var clientTests = []struct {
 	{"PINStatus", testPINStatus},
 	{"BlockedPIN", testBlockedPIN},
 	{"ManagementKeyStored", testManagementKeyStored},
+	{"PINRetries", testPINRetries},
 }
 
 // TestClient runs clientTests against every fake firmware profile.
@@ -1213,5 +1214,37 @@ func testManagementKeyStored(t *testing.T, tg target) {
 	// Setting an already-set flag is a no-op and does not authenticate.
 	if err := yk.SetManagementKeyStored(nil); err != nil {
 		t.Errorf("SetManagementKeyStored with the mark set: %v", err)
+	}
+}
+
+// testPINRetries verifies that PINRetries reports remaining tries even while
+// the PIN is verified (on firmware >= 5.3), and returns ErrUnsupported on
+// older firmware.
+func testPINRetries(t *testing.T, tg target) {
+	yk := tg.open(t)
+	want := func(what string, want int) {
+		t.Helper()
+		got, err := yk.PINRetries()
+		if !tg.atLeast(5, 3) {
+			if !errors.Is(err, errors.ErrUnsupported) {
+				t.Errorf("%s, PINRetries() = %d, %v, want ErrUnsupported", what, got, err)
+			}
+			return
+		}
+		if err != nil || got != want {
+			t.Errorf("%s, PINRetries() = %d, %v, want %d", what, got, err, want)
+		}
+	}
+	want("at first", 3)
+	if err := yk.VerifyPIN("654321"); err == nil {
+		t.Fatal("VerifyPIN worked with a wrong PIN")
+	}
+	want("after a wrong PIN", 2)
+	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	want("with the PIN verified", 3)
+	if !verified(t, yk) {
+		t.Error("PINRetries forgot the PIN")
 	}
 }

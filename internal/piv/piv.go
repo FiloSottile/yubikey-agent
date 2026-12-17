@@ -405,6 +405,26 @@ func (yk *YubiKey) PINStatus() (PINStatus, error) {
 	return PINStatus{}, err
 }
 
+// PINRetries reads the remaining PIN retry count from PIN metadata. Unlike
+// [YubiKey.PINStatus], this works even while the PIN is verified. Returns an
+// error wrapping [errors.ErrUnsupported] on firmware < 5.3.0 (no GET METADATA).
+func (yk *YubiKey) PINRetries() (int, error) {
+	// https://developers.yubico.com/PIV/Introduction/Yubico_extensions.html#_get_metadata
+	resp, err := yk.tx.Transmit(apdu{instruction: insGetMetadata, param2: 0x80})
+	if isStatus(err, 0x6d, 0x00) {
+		return 0, fmt.Errorf("PIN metadata: %w", errors.ErrUnsupported)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("command failed: %w", err)
+	}
+	// Tag 0x06 encodes [totalTries, remainingTries].
+	retries, err := findTLVTag(resp, 0x06)
+	if err != nil || len(retries) != 2 {
+		return 0, errors.New("unexpected PIN metadata")
+	}
+	return int(retries[1]), nil
+}
+
 // Retries returns the number of attempts remaining to enter the correct PIN.
 func (yk *YubiKey) Retries() (int, error) {
 	return ykPINRetries(yk.tx)
