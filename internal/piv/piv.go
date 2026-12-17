@@ -74,6 +74,11 @@ const (
 	// non-standard; implemented by YubiKey 5.7.x. Previous versions supported
 	// Ed25519 on SoloKeys with the value 0x22
 	algEd25519 = 0xE0
+	// ML-DSA, on YubiKey firmware 6.0 and later.
+	// https://github.com/Yubico/yubikey-manager/blob/release/6.0.0-beta.1/crates/yubikit/src/piv.rs
+	algMLDSA44 = 0xE2
+	algMLDSA65 = 0xE3
+	algMLDSA87 = 0xE4
 
 	// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-78-4.pdf#page=16
 	keyAuthentication     = 0x9a

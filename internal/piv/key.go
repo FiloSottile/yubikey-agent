@@ -30,6 +30,8 @@ import (
 	"math/big"
 	"strconv"
 
+	"crypto/mldsa"
+
 	"golang.org/x/crypto/cryptobyte"
 )
 
@@ -151,6 +153,9 @@ const (
 	AlgorithmRSA2048
 	AlgorithmRSA3072
 	AlgorithmRSA4096
+	AlgorithmMLDSA44
+	AlgorithmMLDSA65
+	AlgorithmMLDSA87
 )
 
 // PINPolicy represents PIN requirements when signing or decrypting with an
@@ -246,6 +251,9 @@ var algorithmsMap = map[Algorithm]byte{
 	AlgorithmEC256:   algECCP256,
 	AlgorithmEC384:   algECCP384,
 	AlgorithmEd25519: algEd25519,
+	AlgorithmMLDSA44: algMLDSA44,
+	AlgorithmMLDSA65: algMLDSA65,
+	AlgorithmMLDSA87: algMLDSA87,
 }
 
 var algorithmsMapInv = map[byte]Algorithm{
@@ -256,6 +264,16 @@ var algorithmsMapInv = map[byte]Algorithm{
 	algRSA2048: AlgorithmRSA2048,
 	algRSA3072: AlgorithmRSA3072,
 	algRSA4096: AlgorithmRSA4096,
+	algMLDSA44: AlgorithmMLDSA44,
+	algMLDSA65: AlgorithmMLDSA65,
+	algMLDSA87: AlgorithmMLDSA87,
+}
+
+// mldsaParameters are the parameter sets of the ML-DSA algorithms.
+var mldsaParameters = map[Algorithm]mldsa.Parameters{
+	AlgorithmMLDSA44: mldsa.MLDSA44(),
+	AlgorithmMLDSA65: mldsa.MLDSA65(),
+	AlgorithmMLDSA87: mldsa.MLDSA87(),
 }
 
 func ykAttest(tx *scTx, slot Slot) (*x509.Certificate, error) {
@@ -564,7 +582,8 @@ type Key struct {
 }
 
 // GenerateKey generates an asymmetric key on the card, returning the key's
-// public key.
+// public key. If the card rejects the algorithm or policies (status 6A80), the
+// returned error wraps [errors.ErrUnsupported].
 func (yk *YubiKey) GenerateKey(key []byte, slot Slot, opts Key) (crypto.PublicKey, error) {
 	if err := ykAuthenticate(yk.tx, key, yk.rand); err != nil {
 		return nil, fmt.Errorf("authenticating with management key: %w", err)
@@ -575,7 +594,7 @@ func (yk *YubiKey) GenerateKey(key []byte, slot Slot, opts Key) (crypto.PublicKe
 func ykGenerateKey(tx *scTx, slot Slot, o Key) (crypto.PublicKey, error) {
 	alg, ok := algorithmsMap[o.Algorithm]
 	if !ok {
-		return nil, fmt.Errorf("unsupported algorithm")
+		return nil, fmt.Errorf("unsupported algorithm: %w", errors.ErrUnsupported)
 	}
 	tp, ok := touchPolicyMap[o.TouchPolicy]
 	if !ok {
@@ -598,6 +617,9 @@ func ykGenerateKey(tx *scTx, slot Slot, o Key) (crypto.PublicKey, error) {
 		},
 	}
 	resp, err := tx.Transmit(cmd)
+	if isStatus(err, 0x6a, 0x80) {
+		return nil, fmt.Errorf("the card refused the algorithm or the policies: %w (%v)", errors.ErrUnsupported, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("command failed: %w", err)
 	}
@@ -628,6 +650,16 @@ func decodePublic(b []byte, alg Algorithm) (crypto.PublicKey, error) {
 		pub, err := decodeEd25519Public(b)
 		if err != nil {
 			return nil, fmt.Errorf("decoding ed25519 public key: %v", err)
+		}
+		return pub, nil
+	case AlgorithmMLDSA44, AlgorithmMLDSA65, AlgorithmMLDSA87:
+		p, _, err := unmarshalASN1(b, 2, 0x07) // tag 0x87 (raw ML-DSA public key)
+		if err != nil {
+			return nil, fmt.Errorf("decoding ml-dsa public key: %v", err)
+		}
+		pub, err := mldsa.NewPublicKey(mldsaParameters[alg], p)
+		if err != nil {
+			return nil, fmt.Errorf("decoding ml-dsa public key: %v", err)
 		}
 		return pub, nil
 	default:
@@ -693,6 +725,8 @@ func (yk *YubiKey) PrivateKey(slot Slot, public crypto.PublicKey) (crypto.Privat
 		return &ECDSAPrivateKey{yk, slot, pub}, nil
 	case ed25519.PublicKey:
 		return &keyEd25519{yk, slot, pub}, nil
+	case *mldsa.PublicKey:
+		return &keyMLDSA{yk, slot, pub}, nil
 	case *rsa.PublicKey:
 		return &keyRSA{yk, slot, pub}, nil
 	default:
@@ -810,6 +844,22 @@ func (k *keyEd25519) Sign(rand io.Reader, message []byte, opts crypto.SignerOpts
 	return ykSignEd25519(k.yk.tx, k.slot, k.pub, message, opts)
 }
 
+type keyMLDSA struct {
+	yk   *YubiKey
+	slot Slot
+	pub  *mldsa.PublicKey
+}
+
+func (k *keyMLDSA) Public() crypto.PublicKey {
+	return k.pub
+}
+
+// Sign signs message on the card, taking an optional context from
+// *mldsa.Options. The card produces hedged signatures using its own RNG.
+func (k *keyMLDSA) Sign(rand io.Reader, message []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return ykSignMLDSA(k.yk.tx, k.slot, k.pub, message, opts)
+}
+
 type keyRSA struct {
 	yk   *YubiKey
 	slot Slot
@@ -865,6 +915,54 @@ func ykSignECDSA(tx *scTx, slot Slot, pub *ecdsa.PublicKey, digest []byte) ([]by
 		return nil, fmt.Errorf("unmarshal response signature: %v", err)
 	}
 	return rs, nil
+}
+
+func ykSignMLDSA(tx *scTx, slot Slot, pub *mldsa.PublicKey, message []byte, opts crypto.SignerOpts) ([]byte, error) {
+	var alg byte
+	switch pub.Parameters() {
+	case mldsa.MLDSA44():
+		alg = algMLDSA44
+	case mldsa.MLDSA65():
+		alg = algMLDSA65
+	case mldsa.MLDSA87():
+		alg = algMLDSA87
+	}
+	if opts != nil && opts.HashFunc() != crypto.Hash(0) {
+		return nil, fmt.Errorf("unsupported ML-DSA message hash %v", opts.HashFunc())
+	}
+	var context string
+	if o, ok := opts.(*mldsa.Options); ok && o != nil {
+		context = o.Context
+	}
+	if len(context) > 255 {
+		return nil, errors.New("ML-DSA context longer than 255 bytes")
+	}
+
+	// Template: empty response tag (0x82), optional context (0x83), message (0x81).
+	data := []byte{0x82, 0x00}
+	if context != "" {
+		data = append(data, marshalASN1(0x87, []byte(context))...)
+	}
+	data = append(data, marshalASN1(0x81, message)...)
+	cmd := apdu{
+		instruction: insAuthenticate,
+		param1:      alg,
+		param2:      byte(slot.Key),
+		data:        marshalASN1(0x7c, data),
+	}
+	resp, err := tx.Transmit(cmd)
+	if err != nil {
+		return nil, fmt.Errorf("command failed: %w", err)
+	}
+	tmpl, _, err := unmarshalASN1(resp, 1, 0x1c) // 0x7c
+	if err != nil {
+		return nil, fmt.Errorf("unmarshal response: %v", err)
+	}
+	sig, _, err := unmarshalASN1(tmpl, 2, 0x02) // 0x82
+	if err != nil {
+		return nil, fmt.Errorf("unmarshal response signature: %v", err)
+	}
+	return sig, nil
 }
 
 func ykSignEd25519(tx *scTx, slot Slot, pub ed25519.PublicKey, message []byte, opts crypto.SignerOpts) ([]byte, error) {

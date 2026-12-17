@@ -31,6 +31,8 @@ import (
 	"testing"
 	"time"
 
+	"crypto/mldsa"
+
 	"filippo.io/yubikey-agent/internal/fakeyk"
 	"filippo.io/yubikey-agent/internal/piv"
 )
@@ -94,6 +96,8 @@ var clientTests = []struct {
 	{"PINRetries", testPINRetries},
 	{"Objects", testObjects},
 	{"InvalidCertificate", testInvalidCertificate},
+	{"MLDSA", testMLDSA},
+	{"UnsupportedAlgorithm", testUnsupportedAlgorithm},
 }
 
 // TestClient runs clientTests against every fake firmware profile.
@@ -1334,5 +1338,157 @@ func testInvalidCertificate(t *testing.T, tg target) {
 		if _, err := yk.Certificate(slot); !errors.Is(err, piv.ErrInvalidCertificate) || errors.Is(err, piv.ErrNotFound) {
 			t.Errorf("Certificate of a slot with the object %x: %v, want ErrInvalidCertificate", object, err)
 		}
+	}
+}
+
+// testMLDSA verifies ML-DSA-44/65/87 key generation, KeyInfo, and signing
+// (with and without context, short and long messages) on firmware >= 6.0.
+func testMLDSA(t *testing.T, tg target) {
+	if !tg.atLeast(6, 0) {
+		t.Skip("no ML-DSA before firmware 6.0")
+	}
+	yk := tg.open(t)
+	for i, tt := range []struct {
+		alg    piv.Algorithm
+		params mldsa.Parameters
+	}{
+		{piv.AlgorithmMLDSA44, mldsa.MLDSA44()},
+		{piv.AlgorithmMLDSA65, mldsa.MLDSA65()},
+		{piv.AlgorithmMLDSA87, mldsa.MLDSA87()},
+	} {
+		slot, _ := piv.RetiredKeyManagementSlot(0x82 + uint32(i))
+		pub, err := yk.GenerateKey(piv.DefaultManagementKey, slot, piv.Key{
+			Algorithm:   tt.alg,
+			PINPolicy:   piv.PINPolicyNever,
+			TouchPolicy: piv.TouchPolicyNever,
+		})
+		if err != nil {
+			t.Fatalf("%v: %v", tt.params, err)
+		}
+		key, ok := pub.(*mldsa.PublicKey)
+		if !ok || key.Parameters() != tt.params {
+			t.Fatalf("%v: GenerateKey returned a %T", tt.params, pub)
+		}
+		info, err := yk.KeyInfo(slot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Algorithm != tt.alg || !key.Equal(info.PublicKey) || info.PINPolicy != piv.PINPolicyNever {
+			t.Errorf("%v: KeyInfo = %+v", tt.params, info)
+		}
+
+		priv, err := yk.PrivateKey(slot, pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer := priv.(crypto.Signer)
+		if !key.Equal(signer.Public()) {
+			t.Errorf("%v: the signer has another public key", tt.params)
+		}
+		long := bytes.Repeat([]byte("0123456789abcdef"), 60)
+		for _, tc := range []struct {
+			name    string
+			message []byte
+			opts    crypto.SignerOpts
+			context string
+		}{
+			{"no options", []byte("hello"), nil, ""},
+			{"no context", []byte("hello"), &mldsa.Options{}, ""},
+			{"a context", []byte("hello"), &mldsa.Options{Context: "a context"}, "a context"},
+			{"a long message", long, &mldsa.Options{Context: "a context"}, "a context"},
+		} {
+			sig, err := signer.Sign(rand.Reader, tc.message, tc.opts)
+			if err != nil {
+				t.Errorf("%v, %s: %v", tt.params, tc.name, err)
+				continue
+			}
+			if err := mldsa.Verify(key, tc.message, sig, &mldsa.Options{Context: tc.context}); err != nil {
+				t.Errorf("%v, %s: the signature doesn't verify: %v", tt.params, tc.name, err)
+			}
+		}
+		if _, err := signer.Sign(rand.Reader, make([]byte, 64), crypto.MLDSAMu); err == nil {
+			t.Errorf("%v: a signature of a precomputed μ worked, and nothing checks it", tt.params)
+		}
+	}
+
+	// Verify PINPolicyAlways consumes fresh PIN verification per signature
+	// while keeping the PIN verified for subsequent PIN-protected object reads.
+	const iris = 0x5fc121
+	if err := yk.SetObject(piv.DefaultManagementKey, iris, []byte("only with the PIN")); err != nil {
+		t.Fatal(err)
+	}
+	slot, _ := piv.RetiredKeyManagementSlot(0x85)
+	pub, err := yk.GenerateKey(piv.DefaultManagementKey, slot, piv.Key{
+		Algorithm:   piv.AlgorithmMLDSA44,
+		PINPolicy:   piv.PINPolicyAlways,
+		TouchPolicy: piv.TouchPolicyNever,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := yk.PrivateKey(slot, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign := func() error {
+		sig, err := priv.(crypto.Signer).Sign(rand.Reader, []byte("hello"), nil)
+		if err != nil {
+			return err
+		}
+		return mldsa.Verify(pub.(*mldsa.PublicKey), []byte("hello"), sig, nil)
+	}
+	if err := sign(); !errors.Is(err, piv.ErrSecurityStatus) {
+		t.Errorf("signature with PIN policy always and no PIN: %v, want ErrSecurityStatus", err)
+	}
+	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	if err := sign(); err != nil {
+		t.Errorf("signature with PIN policy always, right after the PIN: %v", err)
+	}
+	if _, err := yk.Object(iris); err != nil {
+		t.Errorf("reading an object that needs the PIN, after a signature with PIN policy always: %v", err)
+	}
+	if err := sign(); !errors.Is(err, piv.ErrSecurityStatus) {
+		t.Errorf("a second signature with PIN policy always: %v, want ErrSecurityStatus", err)
+	}
+}
+
+// testUnsupportedAlgorithm verifies that GenerateKey wraps errors.ErrUnsupported
+// for algorithms unavailable on the firmware and leaves the slot empty.
+func testUnsupportedAlgorithm(t *testing.T, tg target) {
+	yk := tg.open(t)
+	slot, _ := piv.RetiredKeyManagementSlot(0x82)
+	for _, tt := range []struct {
+		alg          piv.Algorithm
+		major, minor int
+	}{
+		{piv.AlgorithmEd25519, 5, 7},
+		{piv.AlgorithmMLDSA44, 6, 0},
+		{piv.AlgorithmMLDSA87, 6, 0},
+	} {
+		if tg.atLeast(tt.major, tt.minor) {
+			continue
+		}
+		_, err := yk.GenerateKey(piv.DefaultManagementKey, slot, piv.Key{
+			Algorithm:   tt.alg,
+			PINPolicy:   piv.PINPolicyOnce,
+			TouchPolicy: piv.TouchPolicyAlways,
+		})
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Errorf("GenerateKey with algorithm %v: %v, want ErrUnsupported", tt.alg, err)
+		}
+		if tg.atLeast(5, 3) {
+			if _, err := yk.KeyInfo(slot); !errors.Is(err, piv.ErrNotFound) {
+				t.Errorf("after GenerateKey with algorithm %v, KeyInfo of the slot: %v, want ErrNotFound", tt.alg, err)
+			}
+		}
+	}
+	if _, err := yk.GenerateKey(piv.DefaultManagementKey, slot, piv.Key{
+		Algorithm:   piv.AlgorithmEC384,
+		PINPolicy:   piv.PINPolicyOnce,
+		TouchPolicy: piv.TouchPolicyAlways,
+	}); err != nil {
+		t.Errorf("GenerateKey of a P-384 key: %v", err)
 	}
 }
