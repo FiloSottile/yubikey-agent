@@ -50,6 +50,10 @@ func (v AuthErr) Error() string {
 // ErrNotFound is returned when the requested object on the smart card is not found.
 var ErrNotFound = errors.New("data object or application not found")
 
+// ErrInvalidCertificate is returned by [YubiKey.Certificate] when the slot's
+// data object cannot be parsed as an X.509 certificate.
+var ErrInvalidCertificate = errors.New("the slot holds an object that is not a readable certificate")
+
 // ErrSecurityStatus is returned for APDU status 6982 (security status not
 // satisfied). On a private key operation, this indicates either a missing PIN
 // or a timed-out touch prompt.

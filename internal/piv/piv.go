@@ -1001,6 +1001,52 @@ func (yk *YubiKey) SetMetadata(key []byte, m *Metadata) error {
 	return ykSetProtectedMetadata(yk.tx, key, m, yk.rand)
 }
 
+// Object reads the raw PIV data object identified by id (e.g., 0x5fc109).
+// Returns an error wrapping [ErrNotFound] if absent, or [ErrSecurityStatus]
+// if the object requires PIN verification.
+func (yk *YubiKey) Object(id uint32) ([]byte, error) {
+	resp, err := yk.tx.Transmit(apdu{
+		instruction: insGetData,
+		param1:      0x3f,
+		param2:      0xff,
+		data:        []byte{0x5c, 0x03, byte(id >> 16), byte(id >> 8), byte(id)},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("command failed: %w", err)
+	}
+	obj, _, err := unmarshalASN1(resp, 1, 0x13) // tag 0x53
+	if err != nil {
+		return nil, fmt.Errorf("unmarshaling response: %v", err)
+	}
+	return obj, nil
+}
+
+// SetObject writes a non-empty PIV data object identified by id using the
+// management key. Empty data is rejected because PUT DATA with empty value
+// deletes the object.
+//
+// Caution: on YubiKey 4, overwriting an existing object crashes the card and
+// deletes that object if any object written after it exceeds 2805 bytes.
+func (yk *YubiKey) SetObject(key []byte, id uint32, data []byte) error {
+	if len(data) == 0 {
+		return errors.New("empty data object")
+	}
+	if err := ykAuthenticate(yk.tx, key, yk.rand); err != nil {
+		return fmt.Errorf("authenticating with management key: %w", err)
+	}
+	_, err := yk.tx.Transmit(apdu{
+		instruction: insPutData,
+		param1:      0x3f,
+		param2:      0xff,
+		data: append([]byte{0x5c, 0x03, byte(id >> 16), byte(id >> 8), byte(id)},
+			marshalASN1(0x53, data)...),
+	})
+	if err != nil {
+		return fmt.Errorf("command failed: %w", err)
+	}
+	return nil
+}
+
 // ManagementKeyStored reports whether YubiKey Manager's pivman data object
 // (0x5FFF00) flags the management key as stored in PIN-protected [Metadata].
 func (yk *YubiKey) ManagementKeyStored() (bool, error) {

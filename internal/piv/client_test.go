@@ -92,6 +92,8 @@ var clientTests = []struct {
 	{"BlockedPIN", testBlockedPIN},
 	{"ManagementKeyStored", testManagementKeyStored},
 	{"PINRetries", testPINRetries},
+	{"Objects", testObjects},
+	{"InvalidCertificate", testInvalidCertificate},
 }
 
 // TestClient runs clientTests against every fake firmware profile.
@@ -659,9 +661,17 @@ func testPINAlways(t *testing.T, tg target) {
 		}
 	}
 
+	const iris = 0x5fc121
+	if err := yk.SetObject(piv.DefaultManagementKey, iris, []byte("only with the PIN")); err != nil {
+		t.Fatal(err)
+	}
+
 	verify()
 	if err := always(); err != nil {
 		t.Errorf("signature right after the PIN: %v", err)
+	}
+	if _, err := yk.Object(iris); err != nil {
+		t.Errorf("reading an object that needs the PIN, after a signature with PIN policy always: %v", err)
 	}
 	if err := always(); err == nil {
 		t.Error("a second signature worked without the PIN again")
@@ -1246,5 +1256,83 @@ func testPINRetries(t *testing.T, tg target) {
 	want("with the PIN verified", 3)
 	if !verified(t, yk) {
 		t.Error("PINRetries forgot the PIN")
+	}
+}
+
+// testObjects verifies Object and SetObject, including multi-APDU payloads,
+// management key enforcement, and PIN-protected objects (0x5fc121).
+func testObjects(t *testing.T, tg target) {
+	yk := tg.open(t)
+	const plain, iris = 0x5fa1ff, 0x5fc121
+	for _, id := range []uint32{plain, iris} {
+		if got, err := yk.Object(id); !errors.Is(err, piv.ErrNotFound) && !errors.Is(err, piv.ErrSecurityStatus) {
+			t.Errorf("on a new YubiKey, Object(%06x) = %x, %v, want ErrNotFound or ErrSecurityStatus", id, got, err)
+		}
+	}
+	if got, err := yk.Object(plain); !errors.Is(err, piv.ErrNotFound) {
+		t.Errorf("on a new YubiKey, Object(%06x) = %x, %v, want ErrNotFound", plain, got, err)
+	}
+	if err := yk.SetObject(make([]byte, 24), plain, []byte("hello")); err == nil {
+		t.Error("SetObject worked with a wrong management key")
+	}
+	if got, err := yk.Object(plain); !errors.Is(err, piv.ErrNotFound) {
+		t.Errorf("after a failed SetObject, Object(%06x) = %x, %v, want ErrNotFound", plain, got, err)
+	}
+	if err := yk.SetObject(piv.DefaultManagementKey, plain, nil); err == nil {
+		t.Error("SetObject worked with no data")
+	}
+
+	// Large payload spanning multiple APDUs and multi-byte TLV length.
+	long := bytes.Repeat([]byte("0123456789abcdef"), 40)
+	values := map[uint32][]byte{plain: long, iris: []byte("only with the PIN")}
+	for id, value := range values {
+		if err := yk.SetObject(piv.DefaultManagementKey, id, value); err != nil {
+			t.Fatalf("SetObject(%06x): %v", id, err)
+		}
+	}
+
+	// Reconnect so neither management key nor PIN remain authenticated.
+	yk.Close()
+	yk = tg.open(t)
+	if got, err := yk.Object(plain); err != nil || !bytes.Equal(got, long) {
+		t.Errorf("Object(%06x) = %x, %v, want the %d bytes written", plain, got, err, len(long))
+	}
+	if got, err := yk.Object(iris); !errors.Is(err, piv.ErrSecurityStatus) {
+		t.Errorf("without the PIN, Object(%06x) = %x, %v, want ErrSecurityStatus", iris, got, err)
+	}
+	if err := yk.SetObject(piv.DefaultManagementKey, plain, []byte("short")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := yk.Object(plain); err != nil || string(got) != "short" {
+		t.Errorf("after an overwrite, Object(%06x) = %q, %v", plain, got, err)
+	}
+	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := yk.Object(iris); err != nil || !bytes.Equal(got, values[iris]) {
+		t.Errorf("with the PIN, Object(%06x) = %q, %v, want %q", iris, got, err, values[iris])
+	}
+}
+
+// testInvalidCertificate verifies that Certificate returns ErrInvalidCertificate
+// (not ErrNotFound) when a slot holds unparseable data.
+func testInvalidCertificate(t *testing.T, tg target) {
+	yk := tg.open(t)
+	empty, _ := piv.RetiredKeyManagementSlot(0x82)
+	if _, err := yk.Certificate(empty); !errors.Is(err, piv.ErrNotFound) || errors.Is(err, piv.ErrInvalidCertificate) {
+		t.Errorf("Certificate of an empty slot: %v, want ErrNotFound", err)
+	}
+	// Test both arbitrary bytes and a valid TLV wrapper around invalid DER.
+	for i, object := range [][]byte{
+		[]byte("not a certificate"),
+		{0x70, 0x03, 0x01, 0x02, 0x03, 0x71, 0x01, 0x00, 0xfe, 0x00},
+	} {
+		slot, _ := piv.RetiredKeyManagementSlot(0x83 + uint32(i))
+		if err := yk.SetObject(piv.DefaultManagementKey, slot.Object, object); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := yk.Certificate(slot); !errors.Is(err, piv.ErrInvalidCertificate) || errors.Is(err, piv.ErrNotFound) {
+			t.Errorf("Certificate of a slot with the object %x: %v, want ErrInvalidCertificate", object, err)
+		}
 	}
 }

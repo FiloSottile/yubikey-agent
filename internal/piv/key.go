@@ -370,7 +370,8 @@ func (yk *YubiKey) KeyInfo(slot Slot) (KeyInfo, error) {
 // Certificate returns the certifiate object stored in a given slot.
 //
 // If a certificate hasn't been set in the provided slot, the returned error
-// wraps ErrNotFound.
+// wraps ErrNotFound. If the slot has an object that doesn't parse as a
+// certificate, the returned error wraps ErrInvalidCertificate.
 func (yk *YubiKey) Certificate(slot Slot) (*x509.Certificate, error) {
 	cmd := apdu{
 		instruction: insGetData,
@@ -391,15 +392,15 @@ func (yk *YubiKey) Certificate(slot Slot) (*x509.Certificate, error) {
 	// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-73-4.pdf#page=85
 	obj, _, err := unmarshalASN1(resp, 1, 0x13) // tag 0x53
 	if err != nil {
-		return nil, fmt.Errorf("unmarshaling response: %v", err)
+		return nil, fmt.Errorf("%w: unmarshaling response: %v", ErrInvalidCertificate, err)
 	}
 	certDER, _, err := unmarshalASN1(obj, 1, 0x10) // tag 0x70
 	if err != nil {
-		return nil, fmt.Errorf("unmarshaling certificate: %v", err)
+		return nil, fmt.Errorf("%w: unmarshaling certificate: %v", ErrInvalidCertificate, err)
 	}
 	cert, err := x509.ParseCertificate(certDER)
 	if err != nil {
-		return nil, fmt.Errorf("parsing certificate: %v", err)
+		return nil, fmt.Errorf("%w: parsing certificate: %v", ErrInvalidCertificate, err)
 	}
 	return cert, nil
 }
