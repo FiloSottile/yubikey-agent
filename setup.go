@@ -162,8 +162,8 @@ func inspect(yk *piv.YubiKey, weak bool) (setupState, []*cardKey, error) {
 	}
 }
 
-// keySet tracks which SSH key types are already on a YubiKey and which are
-// known to be unsupported by its firmware.
+// keySet tracks which SSH key types yubikey-agent has already provisioned on a
+// YubiKey and which are known to be unsupported by its firmware.
 type keySet struct {
 	has         map[string]bool
 	unsupported map[string]bool
@@ -174,6 +174,12 @@ func newKeySet(keys []*cardKey) *keySet {
 	s := &keySet{has: make(map[string]bool), unsupported: make(map[string]bool)}
 	made := false
 	for _, k := range keys {
+		// Ignore third-party keys in slot 9a: the agent serves them, but they
+		// may lack touch enforcement or have been imported, so setup still
+		// provisions its own.
+		if !ownCertificate(k.cert) {
+			continue
+		}
 		s.has[k.public.Type()] = true
 		if _, ok := k.cert.PublicKey.(*mldsa.PublicKey); ok {
 			s.mldsa = true
@@ -353,7 +359,12 @@ func printKeys(out io.Writer, keys []*cardKey) {
 		return k.public.Type() == ssh.KeyAlgoMLDSA44Ed25519
 	})
 	for _, k := range keys {
-		switch k.public.Type() {
+		keyType := k.public.Type()
+		// Use the generic custom-key description for third-party keys.
+		if !ownCertificate(k.cert) {
+			keyType = ""
+		}
+		switch keyType {
 		case ssh.KeyAlgoMLDSA87P384:
 			if otherHybrid {
 				fmt.Fprintln(out, "A post-quantum hybrid key, with a stronger hardware-protected half (OpenSSH 10.7+):")

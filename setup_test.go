@@ -538,6 +538,54 @@ func testSetupKeyNoCertificate(t *testing.T, e *env) {
 	}
 }
 
+// TestSetupOtherKey verifies that a third-party key in slot 9a is still served
+// but does not satisfy setup's own key list.
+func TestSetupOtherKey(t *testing.T) { eachFirmware(t, testSetupOtherKey) }
+
+func testSetupOtherKey(t *testing.T, e *env) {
+	yk := e.open()
+	pub, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, piv.Key{
+		Algorithm:   piv.AlgorithmEC384,
+		PINPolicy:   piv.PINPolicyOnce,
+		TouchPolicy: piv.TouchPolicyNever,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := otherToolCertificate(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.SetCertificate(piv.DefaultManagementKey, piv.SlotAuthentication, cert); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+	other, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keys := e.setup("hunter22")
+	// The third-party P-384 key sorts after setup's own P-384 key.
+	if got, want := keyTypes(keys), append(e.defaultTypes(), ssh.KeyAlgoECDSA384); !slices.Equal(got, want) {
+		t.Fatalf("setup printed keys of types %v, want %v", got, want)
+	}
+	if last := keys[len(keys)-1]; !bytes.Equal(last.Marshal(), other.Marshal()) {
+		t.Error("the key of the other tool is not the last one")
+	}
+	if listed := e.keys(); !sameKeys(listed, keys) {
+		t.Errorf("the agent lists %v, want %v", listed, keys)
+	}
+	for _, k := range keys {
+		if err := e.sign(k); err != nil {
+			t.Errorf("signature with the %s key: %v", k.Type(), err)
+		}
+	}
+	if out, err := e.typeSetup(); err != nil || !strings.Contains(out, "This YubiKey is already set up") {
+		t.Errorf("setup of the completed YubiKey: %v\n%s", err, out)
+	}
+}
+
 // TestSetupUnknownKey verifies that setup skips a slot holding an
 // uncertificated key whose algorithm internal/piv cannot parse (X25519).
 func TestSetupUnknownKey(t *testing.T) {
