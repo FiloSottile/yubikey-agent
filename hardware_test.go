@@ -45,6 +45,8 @@ var hardwareTests = []struct {
 	{"SetupChangedPIN", testSetupChangedPIN},
 	{"SetupChangedPUK", testSetupChangedPUK},
 	{"SetupLargeObject", testSetupLargeObject},
+	{"SetupObjects", testSetupObjects},
+	{"SetupOlderVersionObjects", testSetupOlderVersionObjects},
 }
 
 // serialBackend reads the YubiKey serial number on every Connect to satisfy

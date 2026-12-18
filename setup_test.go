@@ -477,6 +477,41 @@ func TestSetupNearlyFull(t *testing.T) {
 	}
 }
 
+// TestSetupObjects verifies that other tools can still update the stored
+// management key, pivman data, and CHUID after setup without hitting the
+// firmware < 5.4.3 large-object bug.
+func TestSetupObjects(t *testing.T) { eachFirmware(t, testSetupObjects) }
+
+func testSetupObjects(t *testing.T, e *env) {
+	// ykman updates CHUID whenever it modifies a certificate.
+	const chuid = 0x5fc102
+	yk := e.open()
+	if err := yk.SetObject(piv.DefaultManagementKey, chuid, []byte("a CHUID")); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+
+	keys := e.setup("hunter22")
+	yk = e.open()
+	if got, err := yk.Object(chuid); err != nil || string(got) != "a CHUID" {
+		t.Errorf("after setup the CHUID is %q, %v", got, err)
+	}
+	yk.Close()
+	e.otherToolChanges("hunter22")
+	e.signEach(keys)
+}
+
+// TestSetupOlderVersionObjects is [TestSetupObjects] for an upgraded older
+// setup.
+func TestSetupOlderVersionObjects(t *testing.T) { eachFirmware(t, testSetupOlderVersionObjects) }
+
+func testSetupOlderVersionObjects(t *testing.T, e *env) {
+	e.olderSetup("hunter22")
+	keys := e.setup("hunter22")
+	e.otherToolChanges("hunter22")
+	e.signEach(keys)
+}
+
 // TestSetupLargeObject upgrades an older setup after another tool wrote a
 // large (>2805-byte) certificate after the stored management key, ensuring
 // setup does not trigger the firmware < 5.4.3 object-deletion bug.
@@ -604,12 +639,14 @@ func TestSetupUnplugged(t *testing.T) {
 					pin = "hunter22"
 				}
 				err = yk.AuthenticateManagementKey(piv.DefaultManagementKey)
+				missing := false
 				if err != nil {
 					var m *piv.Metadata
 					if m, err = yk.Metadata(pin); err == nil && m.ManagementKey != nil {
 						err = yk.AuthenticateManagementKey(*m.ManagementKey)
 					} else if err == nil {
 						err = errors.New("no management key is stored")
+						missing = true
 					}
 				}
 				marked, markErr := yk.ManagementKeyStored()
@@ -619,6 +656,15 @@ func TestSetupUnplugged(t *testing.T) {
 				}
 				if marked {
 					step = 7
+				}
+				// On firmware < 5.4.3, unplugging while setCertificate temporarily
+				// relocates the stored management key around a large certificate
+				// can lose it (occurs after the pivman flag, when step == 7).
+				if v := e.version; missing && step == 7 && (v.Major < 5 || v.Major == 5 && (v.Minor < 4 || v.Minor == 4 && v.Patch < 3)) {
+					if out, err := e.typeSetup("hunter22", "hunter22"); err == nil {
+						t.Errorf("unplugged at command %d: the second setup worked without the management key:\n%s", n, out)
+					}
+					continue
 				}
 				if err != nil {
 					t.Fatalf("unplugged at command %d: the management key is neither the default nor the stored one: %v", n, err)
