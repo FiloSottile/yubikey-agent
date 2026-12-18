@@ -1064,6 +1064,27 @@ func (yk *YubiKey) SetObject(key []byte, id uint32, data []byte) error {
 	return nil
 }
 
+// DeleteObject removes the PIV data object identified by id using the
+// management key.
+//
+// Caution: as with [YubiKey.SetObject], deleting an object on firmware < 5.4.3
+// crashes the card if any object written after it exceeds 2805 bytes.
+func (yk *YubiKey) DeleteObject(key []byte, id uint32) error {
+	if err := ykAuthenticate(yk.tx, key, yk.rand); err != nil {
+		return fmt.Errorf("authenticating with management key: %w", err)
+	}
+	_, err := yk.tx.Transmit(apdu{
+		instruction: insPutData,
+		param1:      0x3f,
+		param2:      0xff,
+		data:        []byte{0x5c, 0x03, byte(id >> 16), byte(id >> 8), byte(id), 0x53, 0x00},
+	})
+	if err != nil {
+		return fmt.Errorf("command failed: %w", err)
+	}
+	return nil
+}
+
 // ManagementKeyStored reports whether YubiKey Manager's pivman data object
 // (0x5FFF00) flags the management key as stored in PIN-protected [Metadata].
 func (yk *YubiKey) ManagementKeyStored() (bool, error) {

@@ -95,6 +95,7 @@ var clientTests = []struct {
 	{"ManagementKeyStored", testManagementKeyStored},
 	{"PINRetries", testPINRetries},
 	{"Objects", testObjects},
+	{"DeleteObject", testDeleteObject},
 	{"InvalidCertificate", testInvalidCertificate},
 	{"MLDSA", testMLDSA},
 	{"UnsupportedAlgorithm", testUnsupportedAlgorithm},
@@ -1326,6 +1327,39 @@ func testObjects(t *testing.T, tg target) {
 	}
 	if got, err := yk.Object(iris); err != nil || !bytes.Equal(got, values[iris]) {
 		t.Errorf("with the PIN, Object(%06x) = %q, %v, want %q", iris, got, err, values[iris])
+	}
+}
+
+func testDeleteObject(t *testing.T, tg target) {
+	yk := tg.open(t)
+	const plain, iris = 0x5fa1ff, 0x5fc121
+	for _, id := range []uint32{plain, iris} {
+		if err := yk.SetObject(piv.DefaultManagementKey, id, []byte("hello")); err != nil {
+			t.Fatalf("SetObject(%06x): %v", id, err)
+		}
+	}
+	if err := yk.DeleteObject(make([]byte, 24), plain); err == nil {
+		t.Error("DeleteObject worked with a wrong management key")
+	}
+	if got, err := yk.Object(plain); err != nil || string(got) != "hello" {
+		t.Errorf("after a failed DeleteObject, Object(%06x) = %q, %v", plain, got, err)
+	}
+	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uint32{plain, iris} {
+		if err := yk.DeleteObject(piv.DefaultManagementKey, id); err != nil {
+			t.Fatalf("DeleteObject(%06x): %v", id, err)
+		}
+		if got, err := yk.Object(id); !errors.Is(err, piv.ErrNotFound) {
+			t.Errorf("after DeleteObject, Object(%06x) = %q, %v, want ErrNotFound", id, got, err)
+		}
+		if err := yk.SetObject(piv.DefaultManagementKey, id, []byte("again")); err != nil {
+			t.Fatalf("SetObject(%06x) after DeleteObject: %v", id, err)
+		}
+		if got, err := yk.Object(id); err != nil || string(got) != "again" {
+			t.Errorf("after DeleteObject and SetObject, Object(%06x) = %q, %v", id, got, err)
+		}
 	}
 }
 
