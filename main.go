@@ -143,6 +143,10 @@ type Agent struct {
 	// the duration of each request via begin/End.
 	yk     *piv.YubiKey
 	serial uint32
+	// wrongPIN is set after a rejected PIN until a valid PIN is verified.
+	// Persisting it across requests tells pinentry to prompt interactively
+	// instead of silently resubmitting a stale keyring PIN.
+	wrongPIN bool
 }
 
 var _ agent.ExtendedAgent = &Agent{}
@@ -524,7 +528,7 @@ func (a *Agent) unlock(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, e
 		if retries == 0 {
 			return nil, 0, a.pinBlocked()
 		}
-		pin, err := a.getPIN(retries, len(rejected) > 0)
+		pin, err := a.getPIN(retries, a.wrongPIN)
 		if err != nil {
 			return nil, 0, fmt.Errorf("pin prompt: %v", err)
 		}
@@ -548,6 +552,7 @@ func (a *Agent) unlock(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, e
 		}
 		err = a.yk.VerifyPIN(pin)
 		if err == nil {
+			a.wrongPIN = false
 			return s, policy, nil
 		}
 		a.yk.End()
@@ -555,6 +560,7 @@ func (a *Agent) unlock(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, e
 		if !errors.As(err, &wrong) {
 			return nil, 0, err
 		}
+		a.wrongPIN = true
 		if wrong.Retries == 0 {
 			return nil, 0, a.pinBlocked()
 		}
