@@ -294,6 +294,38 @@ func (yk *YubiKey) Version() (Version, error) {
 	}, nil
 }
 
+// PINDefault reports whether the PIN is still set to its factory default,
+// without consuming a retry. Returns an error wrapping [errors.ErrUnsupported]
+// on firmware < 5.3.0.
+func (yk *YubiKey) PINDefault() (bool, error) {
+	return ykDefault(yk.tx, 0x80)
+}
+
+// PUKDefault reports whether the PUK is still set to its factory default,
+// without consuming a retry. Returns an error wrapping [errors.ErrUnsupported]
+// on firmware < 5.3.0.
+func (yk *YubiKey) PUKDefault() (bool, error) {
+	return ykDefault(yk.tx, 0x81)
+}
+
+// ykDefault queries GET METADATA for PIN (0x80) or PUK (0x81) default status.
+func ykDefault(tx *scTx, reference byte) (bool, error) {
+	// https://developers.yubico.com/PIV/Introduction/Yubico_extensions.html#_get_metadata
+	resp, err := tx.Transmit(apdu{instruction: insGetMetadata, param2: reference})
+	if noMetadata(err) {
+		return false, fmt.Errorf("PIN metadata: %w", errors.ErrUnsupported)
+	}
+	if err != nil {
+		return false, fmt.Errorf("command failed: %w", err)
+	}
+	// Tag 0x05: 0x01 = default, 0x00 = changed.
+	isDefault, err := findTLVTag(resp, 0x05)
+	if err != nil || len(isDefault) != 1 {
+		return false, errors.New("unexpected PIN metadata")
+	}
+	return isDefault[0] != 0, nil
+}
+
 // Ping checks that the card is still reachable on this connection by sending
 // GET VERSION, which does not alter card state or PIN verification.
 func (yk *YubiKey) Ping() error {
