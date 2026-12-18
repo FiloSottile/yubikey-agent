@@ -268,6 +268,9 @@ func (c *Card) pivCommand(ins, p1, p2 byte, data []byte) ([]byte, uint16, error)
 
 	case insGetMetadata:
 		if !c.fw.metadata {
+			if c.fw.functionNotSupported {
+				return nil, swFunctionNotSupported, nil
+			}
 			return nil, swInsNotSupported, nil
 		}
 		return c.getMetadata(p1, p2)

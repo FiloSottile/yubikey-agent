@@ -127,6 +127,9 @@ type Firmware struct {
 	fragileObject int
 	// longPIN requires new PINs and PUKs to be 8 characters (YubiKey 5 FIPS).
 	longPIN bool
+	// functionNotSupported returns SW 6A81 instead of 6D00 when GET METADATA
+	// is unsupported.
+	functionNotSupported bool
 }
 
 // Supported firmware profiles.
@@ -189,6 +192,16 @@ var Firmware574FIPS = func() *Firmware {
 	fw := *Firmware571
 	fw.version = [3]byte{5, 7, 4}
 	fw.longPIN = true
+	return &fw
+}()
+
+// Firmware437NotSupported is [Firmware437] modified to return SW 6A81
+// (function not supported) instead of 6D00 for GET METADATA. It is based on
+// github.com/igloo22225/lugh rather than direct hardware observation and is
+// omitted from [Firmwares].
+var Firmware437NotSupported = func() *Firmware {
+	fw := *Firmware437
+	fw.functionNotSupported = true
 	return &fw
 }()
 
@@ -590,6 +603,7 @@ const (
 	swAuthMethodBlocked    = 0x6983
 	swConditionsNotMet     = 0x6985
 	swIncorrectData        = 0x6a80
+	swFunctionNotSupported = 0x6a81
 	swFileNotFound         = 0x6a82
 	swNotEnoughMemory      = 0x6a84
 	swReferenceDataMissing = 0x6a88
