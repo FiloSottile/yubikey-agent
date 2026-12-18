@@ -92,7 +92,7 @@ type Firmware struct {
 	tdesManagementKey bool
 	// defaultManagementAlg is the algorithm of the factory default management key.
 	defaultManagementAlg byte
-	// ed25519 reports whether slots support Ed25519 keys.
+	// ed25519 reports whether slots support Ed25519 and X25519 keys.
 	ed25519 bool
 	// mldsa reports whether slots support ML-DSA keys.
 	mldsa bool
