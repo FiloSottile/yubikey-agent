@@ -396,6 +396,47 @@ func testSetupChangedPINAndPUK(t *testing.T, e *env) {
 	e.signEach(publicKeys(out))
 }
 
+// TestSetupDefaultPIN verifies that setup prompts for a new PIN (and rotates a
+// default PUK) when another tool stored a management key but left DefaultPIN.
+func TestSetupDefaultPIN(t *testing.T) { eachFirmware(t, testSetupDefaultPIN) }
+
+func testSetupDefaultPIN(t *testing.T, e *env) {
+	yk := e.open()
+	mk := make([]byte, 24)
+	rand.Read(mk)
+	if err := yk.SetManagementKey(piv.DefaultManagementKey, mk); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.SetMetadata(mk, &piv.Metadata{ManagementKey: &mk}); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.SetManagementKeyStored(mk); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+
+	// Cancelling before choosing a new PIN leaves the card unchanged.
+	if out, err := e.typeSetup(piv.DefaultPIN); err == nil {
+		t.Fatalf("setup worked with the default PIN:\n%s", out)
+	}
+	if certs := e.certificates(); len(certs) != 0 {
+		t.Errorf("setup made %d keys with the default PIN", len(certs))
+	}
+
+	out, err := e.typeSetup(piv.DefaultPIN, "hunter22", "hunter22")
+	if err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	e.mu.Lock()
+	e.pin = "hunter22"
+	e.mu.Unlock()
+	e.credentials("hunter22", "hunter22")
+	if !bytes.Equal(e.managementKey("hunter22"), mk) {
+		t.Error("setup changed the management key")
+	}
+	e.signEach(publicKeys(out))
+}
+
 // TestSetupLastTry verifies that setup does not spend the last PIN retry
 // probing DefaultPIN.
 func TestSetupLastTry(t *testing.T) {

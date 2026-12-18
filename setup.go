@@ -440,7 +440,8 @@ func printKeys(out io.Writer, keys []*cardKey) {
 	fmt.Fprintln(out, "(Note that ssh-copy-id adds all available keys by default.)")
 }
 
-func newSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte, error)) ([]*cardKey, error) {
+// choosePIN prompts the user to enter and confirm a new PIN.
+func choosePIN(out io.Writer, readPIN func() ([]byte, error)) ([]byte, error) {
 	fmt.Fprintln(out, "🔐 The PIN is up to 8 numbers, letters, or symbols. Not just numbers!")
 	fmt.Fprintln(out, "❌ The keys will be lost if the PIN and PUK are locked after 3 incorrect tries.")
 	fmt.Fprintln(out, "")
@@ -460,6 +461,14 @@ func newSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte,
 		return nil, fmt.Errorf("Failed to read PIN: %w", err)
 	} else if !bytes.Equal(repeat, pin) {
 		return nil, errors.New("PINs don't match!")
+	}
+	return pin, nil
+}
+
+func newSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte, error)) ([]*cardKey, error) {
+	pin, err := choosePIN(out, readPIN)
+	if err != nil {
+		return nil, err
 	}
 
 	fmt.Fprintln(out, "")
@@ -618,22 +627,51 @@ func completeSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]
 			rejected = append(rejected, string(pin))
 			continue
 		}
-		defer yk.End()
 		if err != nil {
+			yk.End()
 			return nil, fmt.Errorf("Failed to read the Management Key from the device: %w", err)
 		}
+		// Verify we have a working management key (stored or default) before
+		// prompting for a new PIN or modifying the card. The default key may
+		// still be active if an earlier setup was interrupted before rotating it.
+		if m.ManagementKey == nil || yk.AuthenticateManagementKey(*m.ManagementKey) != nil {
+			if err := yk.AuthenticateManagementKey(piv.DefaultManagementKey); err != nil {
+				yk.End()
+				if errors.Is(err, piv.ErrSecurityStatus) {
+					return nil, errManagementKey
+				}
+				return nil, fmt.Errorf("Failed to check the Management Key: %w", err)
+			}
+		}
+		// Another tool may have stored a management key while leaving the default PIN.
+		newPIN := string(pin) == piv.DefaultPIN
+		if newPIN {
+			yk.End()
+			fmt.Fprintln(out, "")
+			fmt.Fprintln(out, "🙅 This YubiKey still has the default PIN!")
+			fmt.Fprintln(out, "")
+			if pin, err = choosePIN(out, readPIN); err != nil {
+				return nil, err
+			}
+			if _, err := beginYK(yk); err != nil {
+				return nil, fmt.Errorf("Failed to access the YubiKey: %w", err)
+			}
+			if err := yk.SetPIN(piv.DefaultPIN, string(pin)); err != nil {
+				yk.End()
+				return nil, errCredential("PIN", err)
+			}
+			// Verify the new PIN so addKeys can seal hybrid stored keys.
+			if err := yk.VerifyPIN(string(pin)); err != nil {
+				yk.End()
+				return nil, fmt.Errorf("Failed to verify the new PIN: %w", err)
+			}
+		}
+		defer yk.End()
 
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "🧪 Reticulating splines...")
 		if m.ManagementKey == nil {
-			// No stored management key; if the default management key still
-			// works, rotate the PUK (if default) and management key now.
-			err := yk.AuthenticateManagementKey(piv.DefaultManagementKey)
-			if errors.Is(err, piv.ErrSecurityStatus) {
-				return nil, errManagementKey
-			} else if err != nil {
-				return nil, fmt.Errorf("Failed to check the Management Key: %w", err)
-			}
+			// Rotate the PUK (if still default) and store a new management key.
 			key := make([]byte, 24)
 			if _, err := rand.Read(key); err != nil {
 				return nil, err
@@ -647,6 +685,11 @@ func completeSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]
 			return addKeys(yk, key, weak)
 		}
 		key := *m.ManagementKey
+		if newPIN {
+			if _, err := setPUK(yk, string(pin), out); err != nil {
+				return nil, err
+			}
+		}
 		// Finish rotating the management key if a previous setup was
 		// interrupted after storing and flagging it.
 		if err := yk.AuthenticateManagementKey(key); errors.Is(err, piv.ErrSecurityStatus) {
