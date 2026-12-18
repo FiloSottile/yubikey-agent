@@ -112,6 +112,16 @@ func TestClient(t *testing.T) {
 	}
 }
 
+// TestClientFunctionNotSupported runs clientTests against a profile that
+// returns SW 6A81 instead of 6D00 for GET METADATA.
+func TestClientFunctionNotSupported(t *testing.T) {
+	for _, tt := range clientTests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.test(t, fakeTarget(t, fakeyk.Firmware437NotSupported, 12345678))
+		})
+	}
+}
+
 // fakeTarget creates a fresh fake YubiKey target for fw.
 func fakeTarget(t *testing.T, fw *fakeyk.Firmware, serial uint32) target {
 	t.Helper()
