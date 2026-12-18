@@ -229,8 +229,9 @@ func (s *keySet) next(weak bool) string {
 // freeSlot returns the first empty slot suitable for keyType: slot 9a first
 // for 256-bit compatibility keys (matching older yubikey-agent versions),
 // otherwise retired slots 0x82-0x95. Slots holding an uncertificated key are
-// skipped on firmware >= 5.3; older firmware cannot detect them. Must be
-// called inside a transaction.
+// skipped (on firmware < 5.3, only on-card generated keys can be detected, so
+// imported uncertificated keys appear empty). Must be called inside a
+// transaction.
 func freeSlot(yk *piv.YubiKey, keyType string) (piv.Slot, error) {
 	var slots []piv.Slot
 	if keyType == ssh.KeyAlgoED25519 || keyType == ssh.KeyAlgoECDSA256 {
@@ -249,7 +250,11 @@ func freeSlot(yk *piv.YubiKey, keyType string) (piv.Slot, error) {
 		default:
 			return piv.Slot{}, fmt.Errorf("Failed to read slot %v: %w", slot, err)
 		}
-		if hasKey, _ := slotHasKey(yk, slot); hasKey {
+		hasKey, _, err := yk.HasKey(slot)
+		if err != nil {
+			return piv.Slot{}, fmt.Errorf("Failed to read slot %v: %w", slot, err)
+		}
+		if hasKey {
 			continue
 		}
 		return slot, nil
