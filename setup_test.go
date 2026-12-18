@@ -53,6 +53,30 @@ func testSetupAgain(t *testing.T, e *env) {
 	}
 }
 
+// TestSetupAgainNextToAgent verifies that a read-only setup run does not reset
+// the card or clear a running agent's verified PIN.
+func TestSetupAgainNextToAgent(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		if e.version.Major < 5 {
+			t.Skip("a YubiKey 4 forgets the PIN when another program selects PIV")
+		}
+		keys := e.setup("hunter22")
+		if err := e.sign(keys[0]); err != nil {
+			t.Fatal(err)
+		}
+		prompts := len(e.prompts())
+		if out, err := e.typeSetup(); err != nil || !strings.Contains(out, "This YubiKey is already set up") {
+			t.Fatalf("the second setup: %v\n%s", err, out)
+		}
+		if err := e.sign(keys[0]); err != nil {
+			t.Errorf("signature after the second setup: %v", err)
+		}
+		if n := len(e.prompts()) - prompts; n != 0 {
+			t.Errorf("the agent asked for the PIN %d times after a setup that changed nothing", n)
+		}
+	})
+}
+
 // TestSetupOlderVersion verifies that setup upgrades a YubiKey from an older
 // yubikey-agent by adding the new keys and setting the pivman flag while
 // keeping the existing slot 9a key, PIN, and management key.
