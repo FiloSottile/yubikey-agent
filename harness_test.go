@@ -326,6 +326,48 @@ func (e *env) otherToolAccess(yk *piv.YubiKey, pin string, mark bool) []byte {
 	return key
 }
 
+// otherToolChanges rotates the PIN-protected management key and rewrites the
+// pivman data object and CHUID (simulating ykman). Requires a closed agent.
+func (e *env) otherToolChanges(pin string) {
+	e.t.Helper()
+	yk := e.open()
+	defer yk.Close()
+	m, err := yk.Metadata(pin)
+	if err != nil || m.ManagementKey == nil {
+		e.t.Fatalf("Metadata() = %+v, %v, want the management key", m, err)
+	}
+	key := make([]byte, 24)
+	rand.Read(key)
+	if err := yk.SetManagementKey(*m.ManagementKey, key); err != nil {
+		e.t.Fatal(err)
+	}
+	for _, id := range []uint32{0x5fff00, 0x5fc102} {
+		data, err := yk.Object(id)
+		if errors.Is(err, piv.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			e.t.Fatalf("Object(%06x): %v", id, err)
+		}
+		if err := yk.SetObject(key, id, data); err != nil {
+			e.t.Fatalf("another tool can't change object %06x: %v", id, err)
+		}
+	}
+	if err := yk.SetMetadata(key, &piv.Metadata{ManagementKey: &key}); err != nil {
+		e.t.Fatalf("another tool can't store a new management key: %v", err)
+	}
+
+	if m, err := yk.Metadata(pin); err != nil || m.ManagementKey == nil || !bytes.Equal(*m.ManagementKey, key) {
+		e.t.Errorf("after the change Metadata() = %+v, %v, want the new management key", m, err)
+	}
+	if stored, err := yk.ManagementKeyStored(); err != nil || !stored {
+		e.t.Errorf("after the change ManagementKeyStored() = %v, %v", stored, err)
+	}
+	if err := yk.AuthenticateManagementKey(key); err != nil {
+		e.t.Errorf("the new management key: %v", err)
+	}
+}
+
 func (e *env) managementKey(pin string) []byte {
 	e.t.Helper()
 	yk := e.otherProgram()

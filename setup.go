@@ -666,10 +666,104 @@ func makeKey(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, keyType strin
 	if err != nil {
 		return nil, err
 	}
-	if err := yk.SetCertificate(managementKey, slot, cert); err != nil {
+	if err := setCertificate(yk, managementKey, slot, cert); err != nil {
 		return nil, fmt.Errorf("Failed to store certificate: %w", err)
 	}
 	return sshKey, nil
+}
+
+// largeCertificate is the certificate size threshold above which
+// setCertificate works around the firmware < 5.4.3 object-deletion bug (see
+// [piv.YubiKey.SetObject]). YubiKey 4.3.7 fails above 2805 bytes; 2048 is a
+// conservative margin well above P-384 and below ssh-mldsa87-p384.
+const largeCertificate = 2048
+
+// movedObjects are PIV data objects other tools commonly modify after setup:
+// PRINTED (PIN-protected management key), pivman data, and CHUID. Deleted in
+// reverse order and restored in forward order so the management key is absent
+// for the shortest possible window.
+var movedObjects = []uint32{0x5fc109, 0x5fff00, 0x5fc102}
+
+// setCertificate writes cert to slot (requires a verified PIN).
+//
+// On firmware < 5.4.3, writing a large certificate leaves earlier objects
+// vulnerable to deletion when modified (see [piv.YubiKey.SetObject]). For
+// large certificates on affected firmware, setCertificate temporarily deletes
+// movedObjects, writes cert, and restores them afterward so they sit after the
+// large certificate. Unplugging during this window can lose the stored
+// management key.
+func setCertificate(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, cert *x509.Certificate) error {
+	if len(cert.Raw) <= largeCertificate {
+		return yk.SetCertificate(managementKey, slot, cert)
+	}
+	v, err := yk.Version()
+	if err != nil {
+		return err
+	}
+	if v.Major > 5 || v.Major == 5 && (v.Minor > 4 || v.Minor == 4 && v.Patch >= 3) {
+		return yk.SetCertificate(managementKey, slot, cert)
+	}
+	// Skip relocating if another large certificate is already present: deleting
+	// movedObjects could trigger the bug.
+	slots := []piv.Slot{piv.SlotAuthentication, piv.SlotSignature, piv.SlotKeyManagement, piv.SlotCardAuthentication}
+	for key := uint32(0x82); key <= 0x95; key++ {
+		retired, _ := piv.RetiredKeyManagementSlot(key)
+		slots = append(slots, retired)
+	}
+	for _, other := range slots {
+		data, err := yk.Object(other.Object)
+		if err != nil && !errors.Is(err, piv.ErrNotFound) {
+			return fmt.Errorf("reading the certificate of slot %v: %w", other, err)
+		}
+		if len(data) > largeCertificate {
+			return yk.SetCertificate(managementKey, slot, cert)
+		}
+	}
+
+	type object struct {
+		id   uint32
+		data []byte
+	}
+	var objects []object
+	for _, id := range movedObjects {
+		data, err := yk.Object(id)
+		if errors.Is(err, piv.ErrNotFound) || err == nil && len(data) == 0 {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("reading object %06x: %w", id, err)
+		}
+		objects = append(objects, object{id, data})
+	}
+	var deleted []object
+	for _, o := range slices.Backward(objects) {
+		if err = yk.DeleteObject(managementKey, o.id); err != nil {
+			break
+		}
+		deleted = append(deleted, o)
+	}
+	written := false
+	if err == nil {
+		err = yk.SetCertificate(managementKey, slot, cert)
+		written = err == nil
+	}
+	restore := func() error {
+		for _, o := range slices.Backward(deleted) {
+			if err := yk.SetObject(managementKey, o.id, o.data); err != nil {
+				return fmt.Errorf("writing object %06x back: %w", o.id, err)
+			}
+		}
+		return nil
+	}
+	if rerr := restore(); rerr != nil {
+		err = errors.Join(err, rerr)
+		// If storage ran out while restoring movedObjects, delete the new
+		// certificate and retry restoring them.
+		if written && yk.DeleteObject(managementKey, slot.Object) == nil {
+			restore()
+		}
+	}
+	return err
 }
 
 // newUnsignedCertificate builds an RFC 9925 unsigned X.509 certificate for pub
