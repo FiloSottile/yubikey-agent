@@ -193,9 +193,8 @@ func testSetupOtherTool(t *testing.T, e *env) {
 	}
 }
 
-// TestSetupUnknownManagementKey verifies that setup fails before prompting for
-// a PIN when the management key is neither the default nor PIN-protected,
-// regardless of key length.
+// TestSetupUnknownManagementKey verifies that setup fails when the management
+// key is neither default nor PIN-protected, regardless of key length.
 func TestSetupUnknownManagementKey(t *testing.T) {
 	for _, size := range []int{24, 16, 32} {
 		t.Run(fmt.Sprintf("%d bytes", size), func(t *testing.T) {
@@ -221,16 +220,11 @@ func testSetupUnknownManagementKey(t *testing.T, e *env, size int) {
 		}
 		yk.Close()
 
-		asked := false
-		e.onSetupPIN = func() { asked = true }
-		out, err := e.typeSetup("hunter22", "hunter22")
+		out, err := e.typeSetup(piv.DefaultPIN)
 		const message = "Setup can't work with this YubiKey: the management key\n" +
 			"is not the default and it is not PIN protected."
 		if err == nil || !strings.Contains(err.Error(), message) {
 			t.Errorf("setup: %v, want it to say that it can't get the management key\n%s", err, out)
-		}
-		if asked {
-			t.Error("setup asked for a PIN that it has no use for")
 		}
 	}
 }
@@ -316,6 +310,8 @@ func TestSetupBadPIN(t *testing.T) {
 	})
 }
 
+// TestSetupChangedPIN verifies that setup prompts for an existing non-default
+// PIN (without probing DefaultPIN on firmware >= 5.3) and completes setup.
 func TestSetupChangedPIN(t *testing.T) { eachFirmware(t, testSetupChangedPIN) }
 
 func testSetupChangedPIN(t *testing.T, e *env) {
@@ -325,16 +321,31 @@ func testSetupChangedPIN(t *testing.T, e *env) {
 	}
 	yk.Close()
 
-	out, err := e.typeSetup("hunter33", "hunter33")
-	if err == nil || !strings.Contains(err.Error(), "The default PIN did not work") {
-		t.Errorf("setup: %v, want it to say that the default PIN did not work\n%s", err, out)
+	if out, err := e.typeSetup(); err == nil {
+		t.Fatalf("setup worked without the PIN:\n%s", out)
 	}
-	if out, err := e.typeSetup("hunter22"); err == nil {
-		t.Errorf("a second setup worked with the PIN of the YubiKey:\n%s", out)
+	if e.metadata() {
+		yk := e.otherProgram()
+		if err := yk.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := yk.PINRetries(); err != nil || got != 3 {
+			t.Errorf("after a setup without the PIN, PINRetries() = %d, %v, want 3", got, err)
+		}
+		yk.End()
 	}
 	e.unchanged("hunter22", piv.DefaultPUK)
+
+	keys := e.completeSetup("hunter22")
+	if got, want := keyTypes(keys), e.defaultTypes(); !slices.Equal(got, want) {
+		t.Fatalf("setup printed keys of types %v, want %v", got, want)
+	}
+	e.credentials("hunter22", "hunter22")
+	e.signEach(keys)
 }
 
+// TestSetupChangedPUK verifies that setup preserves a non-default PUK and
+// prints pukNotice.
 func TestSetupChangedPUK(t *testing.T) { eachFirmware(t, testSetupChangedPUK) }
 
 func testSetupChangedPUK(t *testing.T, e *env) {
@@ -345,10 +356,131 @@ func testSetupChangedPUK(t *testing.T, e *env) {
 	yk.Close()
 
 	out, err := e.typeSetup("hunter33", "hunter33")
-	if err == nil || !strings.Contains(err.Error(), "The default PUK did not work") {
-		t.Errorf("setup: %v, want it to say that the default PUK did not work\n%s", err, out)
+	if err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out)
 	}
-	e.unchanged(piv.DefaultPIN, "hunter22")
+	if !strings.Contains(out, pukNotice) {
+		t.Errorf("setup doesn't say that it left the PUK alone:\n%s", out)
+	}
+	e.mu.Lock()
+	e.pin = "hunter33"
+	e.mu.Unlock()
+	e.credentials("hunter33", "hunter22")
+	e.signEach(publicKeys(out))
+}
+
+// TestSetupChangedPINAndPUK is [TestSetupChangedPUK] with a non-default PIN.
+func TestSetupChangedPINAndPUK(t *testing.T) { eachFirmware(t, testSetupChangedPINAndPUK) }
+
+func testSetupChangedPINAndPUK(t *testing.T, e *env) {
+	yk := e.open()
+	if err := yk.SetPIN(piv.DefaultPIN, "hunter22"); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.SetPUK(piv.DefaultPUK, "hunter33"); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+
+	out, err := e.typeSetup("hunter22")
+	if err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, pukNotice) {
+		t.Errorf("setup doesn't say that it left the PUK alone:\n%s", out)
+	}
+	e.mu.Lock()
+	e.pin = "hunter22"
+	e.mu.Unlock()
+	e.credentials("hunter22", "hunter33")
+	e.signEach(publicKeys(out))
+}
+
+// TestSetupLastTry verifies that setup does not spend the last PIN retry
+// probing DefaultPIN.
+func TestSetupLastTry(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		yk := e.open()
+		if err := yk.SetPIN(piv.DefaultPIN, "hunter22"); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := yk.VerifyPIN("hunter33"); err == nil {
+				t.Fatal("VerifyPIN worked with a wrong PIN")
+			}
+		}
+		yk.Close()
+
+		keys := e.completeSetup("hunter22")
+		e.credentials("hunter22", "hunter22")
+		e.signEach(keys)
+	})
+}
+
+// TestSetupStoredKey verifies that setup finds a PIN-protected management key
+// even without the pivman flag or any existing yubikey-agent keys.
+func TestSetupStoredKey(t *testing.T) { eachFirmware(t, testSetupStoredKey) }
+
+func testSetupStoredKey(t *testing.T, e *env) {
+	yk := e.open()
+	mk := e.otherToolAccess(yk, "hunter22", false)
+	yk.Close()
+
+	keys := e.completeSetup("hunter22")
+	if got, want := keyTypes(keys), e.defaultTypes(); !slices.Equal(got, want) {
+		t.Fatalf("setup printed keys of types %v, want %v", got, want)
+	}
+	if !bytes.Equal(e.managementKey("hunter22"), mk) {
+		t.Error("setup changed the management key")
+	}
+	if !e.marked() {
+		t.Error("setup didn't mark the management key as stored")
+	}
+	e.signEach(keys)
+}
+
+// completeSetup runs setup against a card with existing PIN pin and returns
+// the printed SSH public keys.
+func (e *env) completeSetup(pin string) []ssh.PublicKey {
+	e.t.Helper()
+	out, err := e.typeSetup(pin)
+	if err != nil {
+		e.t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "This YubiKey is partially set up") {
+		e.t.Errorf("setup doesn't explain why it asks for the PIN:\n%s", out)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pin = pin
+	return publicKeys(out)
+}
+
+// credentials verifies the card's PIN, PUK, pivman flag, and non-default
+// PIN-protected management key.
+func (e *env) credentials(pin, puk string) {
+	e.t.Helper()
+	mk := e.managementKey(pin)
+	if bytes.Equal(mk, piv.DefaultManagementKey) {
+		e.t.Error("the management key is the default one")
+	}
+	if !e.marked() {
+		e.t.Error("setup didn't mark the management key as stored")
+	}
+	yk := e.otherProgram()
+	if err := yk.Begin(); err != nil {
+		e.t.Fatal(err)
+	}
+	defer yk.End()
+	if err := yk.AuthenticateManagementKey(mk); err != nil {
+		e.t.Errorf("the stored management key after setup: %v", err)
+	}
+	if err := yk.VerifyPIN(pin); err != nil {
+		e.t.Errorf("the PIN after setup: %v", err)
+	}
+	if err := yk.SetPUK(puk, puk); err != nil {
+		e.t.Errorf("the PUK after setup: %v", err)
+	}
 }
 
 // unchanged verifies that the YubiKey still has no keys, the default
@@ -670,12 +802,11 @@ func TestSetupUnplugged(t *testing.T) {
 					t.Fatalf("unplugged at command %d: the management key is neither the default nor the stored one: %v", n, err)
 				}
 
-				// Once the pivman flag is written, a retry must finish setup.
+				// A retry must succeed at every cut-off point, whether setup
+				// prompts for a new PIN or the existing one.
 				out, err = e.typeSetup("hunter22", "hunter22")
 				if err != nil {
-					if marked {
-						t.Errorf("unplugged at command %d: the second setup failed: %v\n%s", n, err, out)
-					}
+					t.Errorf("unplugged at command %d: the second setup failed: %v\n%s", n, err, out)
 					continue
 				}
 				yk = e.open()
