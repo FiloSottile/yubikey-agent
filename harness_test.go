@@ -144,6 +144,45 @@ func (e *env) otherProgramKey() crypto.PublicKey {
 	return pub
 }
 
+// connBackend captures the most recently opened Conn into *conn.
+type connBackend struct {
+	piv.Backend
+	conn *piv.Conn
+}
+
+func (b connBackend) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
+	c, err := b.Backend.Connect(reader, mode)
+	if err == nil {
+		*b.conn = c
+	}
+	return c, err
+}
+
+// x25519Key generates an uncertificated X25519 key in slot via raw APDU
+// (internal/piv does not support X25519) and returns its 32-byte public key.
+// Requires the default management key and a closed agent.
+func (e *env) x25519Key(slot piv.Slot) []byte {
+	e.t.Helper()
+	var conn piv.Conn
+	client := piv.Client{Backend: connBackend{e.agent.client.Backend, &conn}}
+	yk, err := openYK(&client, piv.Exclusive)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer yk.Close()
+	if err := yk.AuthenticateManagementKey(piv.DefaultManagementKey); err != nil {
+		e.t.Fatal(err)
+	}
+	// GENERATE ASYMMETRIC KEY PAIR: alg 0xe1 (X25519), PIN policy once, touch
+	// policy never. Response: 7F49 { 86 <32-byte key> } 9000.
+	resp, err := conn.Transmit([]byte{0x00, 0x47, 0x00, byte(slot.Key), 0x0b,
+		0xac, 0x09, 0x80, 0x01, 0xe1, 0xaa, 0x01, 0x02, 0xab, 0x01, 0x01})
+	if err != nil || len(resp) != 39 || !bytes.HasSuffix(resp, []byte{0x90, 0x00}) {
+		e.t.Fatalf("generating an X25519 key: %x, %v", resp, err)
+	}
+	return resp[5:37]
+}
+
 // olderSetup simulates a YubiKey set up by an earlier version of yubikey-agent
 // (PIN-protected management key and slot 9a key, without the pivman flag).
 func (e *env) olderSetup(pin string) ssh.PublicKey {

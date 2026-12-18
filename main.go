@@ -306,10 +306,10 @@ func (a *Agent) list(explain bool) ([]*cardKey, error) {
 	if _, err := a.yk.Certificate(piv.SlotAuthentication); !errors.Is(err, piv.ErrNotFound) {
 		return nil, nil
 	}
-	switch hasKey, known := slotHasKey(a.yk, piv.SlotAuthentication); {
+	switch hasKey, certain, _ := a.yk.HasKey(piv.SlotAuthentication); {
 	case hasKey:
 		log.Println("Slot 9a of the YubiKey has a key with no certificate, so yubikey-agent can't use it.")
-	case known:
+	case certain:
 		log.Println("The YubiKey has no SSH key, run yubikey-agent -setup to make one.")
 	default:
 		log.Println("Slot 9a of the YubiKey has no certificate. If it has no key either, run yubikey-agent -setup to make one.")
@@ -403,19 +403,6 @@ func keyRank(keyType string) int {
 		return 4
 	}
 	return 5
-}
-
-// slotHasKey reports whether slot holds a key (even without a certificate).
-// known is false on firmware < 5.3, which lacks GET METADATA.
-func slotHasKey(yk *piv.YubiKey, slot piv.Slot) (hasKey, known bool) {
-	_, err := yk.KeyInfo(slot)
-	switch {
-	case err == nil:
-		return true, true
-	case errors.Is(err, piv.ErrNotFound):
-		return false, true
-	}
-	return false, false
 }
 
 // Signers returns a signer for each key on the YubiKey, delegating signing

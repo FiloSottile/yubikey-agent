@@ -502,7 +502,7 @@ func TestSetupReset(t *testing.T) {
 }
 
 // TestSetupKeyNoCertificate verifies that setup leaves an uncertificated key
-// untouched on firmware supporting GET METADATA.
+// untouched.
 func TestSetupKeyNoCertificate(t *testing.T) { eachFirmware(t, testSetupKeyNoCertificate) }
 
 func testSetupKeyNoCertificate(t *testing.T, e *env) {
@@ -517,11 +517,12 @@ func testSetupKeyNoCertificate(t *testing.T, e *env) {
 		t.Errorf("the agent lists %v, want %v", listed, keys)
 	}
 	e.signEach(keys)
-	if !e.metadata() {
-		return
-	}
 	if cert := e.certificates()[0x9a]; cert != nil {
 		t.Error("slot 9a has a certificate after setup")
+	}
+	// KeyInfo requires GET METADATA (>= 5.3) to inspect the public key.
+	if !e.metadata() {
+		return
 	}
 	yk := e.otherProgram()
 	if err := yk.Begin(); err != nil {
@@ -535,6 +536,40 @@ func testSetupKeyNoCertificate(t *testing.T, e *env) {
 	if !key.(*ecdsa.PublicKey).Equal(info.PublicKey) {
 		t.Error("the key in slot 9a changed")
 	}
+}
+
+// TestSetupUnknownKey verifies that setup skips a slot holding an
+// uncertificated key whose algorithm internal/piv cannot parse (X25519).
+func TestSetupUnknownKey(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		if !e.ed25519() {
+			t.Skip("this firmware has no X25519 keys")
+		}
+		pub := e.x25519Key(e.retired(0x82))
+		keys := e.setup("hunter22")
+		if got, want := keyTypes(keys), e.defaultTypes(); !slices.Equal(got, want) {
+			t.Fatalf("setup printed keys of types %v, want %v", got, want)
+		}
+		e.signEach(keys)
+		if cert := e.certificates()[0x82]; cert != nil {
+			t.Error("setup used the slot of the X25519 key")
+		}
+
+		c, err := e.agent.client.Backend.Connect(e.reader(), piv.Shared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close(piv.LeaveCard)
+		selectPIV := []byte{0x00, 0xa4, 0x04, 0x00, 0x05, 0xa0, 0x00, 0x00, 0x03, 0x08}
+		if _, err := c.Transmit(selectPIV); err != nil {
+			t.Fatal(err)
+		}
+		// Verify slot 82's GET METADATA response still contains the X25519 public key.
+		resp, err := c.Transmit([]byte{0x00, 0xf7, 0x00, 0x82})
+		if err != nil || !bytes.Contains(resp, pub) {
+			t.Errorf("the metadata of slot 82 is %x, %v, want the X25519 key %x", resp, err, pub)
+		}
+	})
 }
 
 func TestSetupKeys(t *testing.T) { eachFirmware(t, testSetupKeys) }
@@ -697,11 +732,12 @@ func testSetupInterrupted(t *testing.T, e *env) {
 		t.Errorf("setup of the completed YubiKey: %v\n%s", err, out)
 	}
 
-	if !e.metadata() {
-		return
-	}
 	if cert := e.certificates()[0x83]; cert != nil {
 		t.Error("setup used the slot of the key with no certificate")
+	}
+	// KeyInfo requires GET METADATA (>= 5.3) to inspect the public key.
+	if !e.metadata() {
+		return
 	}
 	other := e.otherProgram()
 	if err := other.Begin(); err != nil {
