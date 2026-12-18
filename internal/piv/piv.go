@@ -679,12 +679,12 @@ func ykAuthenticate(tx *scTx, key []byte, rand io.Reader) error {
 	return nil
 }
 
-// SetManagementKey updates the management key to a new key. Management keys
-// are triple-des keys, however padding isn't verified. To generate a new key,
-// generate 24 random bytes.
+// SetManagementKey updates the management key to newKey.
 //
-// Note: Yubikeys also support aes128, aes192, and aes256 management keys,
-// which are 16, 24, and 32 bytes, respectively.
+// A 24-byte key is stored as 3DES (parity bits are ignored) for compatibility
+// with tools like age-plugin-yubikey, falling back to AES-192 on firmware
+// without 3DES (such as YubiKey 6). 16- and 32-byte keys use AES-128 and
+// AES-256 (requiring firmware >= 5.4.0).
 //
 //	var newKey [24]byte
 //	if _, err := io.ReadFull(rand.Reader, newKey[:]); err != nil {
@@ -706,14 +706,14 @@ func (yk *YubiKey) SetManagementKey(oldKey, newKey []byte) error {
 // ykSetManagementKey updates the management key to a new key. This requires
 // authenticating with the existing management key.
 func ykSetManagementKey(tx *scTx, key []byte, touch bool) error {
-	// Firmware >= 5.4.0 supports AES management keys; older firmware rejects
-	// AES with 6A80 (incorrect data) and only accepts 24-byte 3DES keys.
+	// Unsupported algorithms fail with SW 6A80 (incorrect data): AES on
+	// firmware < 5.4.0, and 3DES on YubiKey 6.
 	var managementKeyTypes []byte
 	switch len(key) {
 	case 16:
 		managementKeyTypes = []byte{algAES128}
 	case 24:
-		managementKeyTypes = []byte{algAES192, alg3DES}
+		managementKeyTypes = []byte{alg3DES, algAES192}
 	case 32:
 		managementKeyTypes = []byte{algAES256}
 	default:

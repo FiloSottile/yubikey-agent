@@ -1059,7 +1059,7 @@ func TestSetupNoRoom(t *testing.T) {
 }
 
 // TestSetupManagementKey verifies that setup stores a non-default management
-// key in PIN-protected metadata and uses AES-192 on firmware that supports it.
+// key in PIN-protected metadata and uses 3DES where supported (AES-192 on YubiKey 6).
 func TestSetupManagementKey(t *testing.T) {
 	eachFirmware(t, func(t *testing.T, e *env) {
 		e.setup("hunter22")
@@ -1096,10 +1096,14 @@ func TestSetupManagementKey(t *testing.T) {
 		if _, err := c.Transmit(selectPIV); err != nil {
 			t.Fatal(err)
 		}
-		const algAES192 = 0x0a
+		// Expect 3DES for age-plugin-yubikey compatibility, or AES-192 on YubiKey 6.
+		alg, name := byte(0x03), "Triple DES"
+		if e.version.Major >= 6 {
+			alg, name = 0x0a, "AES-192"
+		}
 		resp, err := c.Transmit([]byte{0x00, 0xf7, 0x00, 0x9b})
-		if err != nil || len(resp) < 3 || resp[0] != 0x01 || resp[2] != algAES192 {
-			t.Errorf("the metadata of the management key is %x, %v, want AES-192", resp, err)
+		if err != nil || len(resp) < 3 || resp[0] != 0x01 || resp[2] != alg {
+			t.Errorf("the metadata of the management key is %x, %v, want %s", resp, err, name)
 		}
 	})
 }
