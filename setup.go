@@ -42,14 +42,20 @@ func setupYK(client *piv.Client, reset, weak bool, in io.Reader, out io.Writer, 
 		return fmt.Errorf("Failed to connect to the YubiKey: %w", err)
 	}
 	// Reset the card on exit so PIN and management key authentication do not
-	// remain active for other connections.
-	defer yk.CloseWith(piv.ResetCard)
+	// leak to other connections, unless setup only printed keys without
+	// authenticating (preserving a running agent's verified PIN).
+	disposition := piv.ResetCard
+	defer func() { yk.CloseWith(disposition) }()
 	if reset {
 		if err := runReset(yk, in, out); err != nil {
 			return err
 		}
 	}
-	return runSetup(yk, weak, out, readPIN)
+	printed, err := runSetup(yk, weak, out, readPIN)
+	if printed && !reset {
+		disposition = piv.LeaveCard
+	}
+	return err
 }
 
 // runReset reads confirmation from in and resets the YubiKey's PIV applet.
@@ -308,15 +314,15 @@ func addKeys(yk *piv.YubiKey, managementKey []byte, weak bool) ([]*cardKey, erro
 // runSetup configures a new YubiKey, completes a partially set up YubiKey
 // (adding only missing keys and the pivman flag without changing existing
 // credentials or keys), or prints the public keys of an already configured
-// YubiKey.
-func runSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte, error)) error {
+// YubiKey (returning printed=true when no authentication was performed).
+func runSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte, error)) (printed bool, err error) {
 	if _, err := beginYK(yk); err != nil {
-		return fmt.Errorf("Failed to access the YubiKey: %w", err)
+		return false, fmt.Errorf("Failed to access the YubiKey: %w", err)
 	}
 	state, keys, err := inspect(yk, weak)
 	yk.End()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	switch state {
@@ -324,14 +330,14 @@ func runSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte,
 		fmt.Fprintln(out, "✅ This YubiKey is already set up.")
 		fmt.Fprintln(out, "")
 		printKeys(out, keys)
-		return nil
+		return true, nil
 	case setupPartial:
 		if keys, err = completeSetup(yk, weak, out, readPIN); err != nil {
-			return err
+			return false, err
 		}
 	case setupNew:
 		if keys, err = newSetup(yk, weak, out, readPIN); err != nil {
-			return err
+			return false, err
 		}
 	}
 
@@ -343,7 +349,7 @@ func runSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte,
 	fmt.Fprintln(out, "")
 	fmt.Fprintln(out, "Next steps: ensure yubikey-agent is running via launchd/systemd/...,")
 	fmt.Fprintln(out, `set the SSH_AUTH_SOCK environment variable, and test with "ssh-add -L"`)
-	return nil
+	return false, nil
 }
 
 // printKeys writes keys to out in agent order (strongest first).
