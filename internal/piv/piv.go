@@ -578,8 +578,10 @@ func ykAuthenticate(tx *scTx, key []byte, rand io.Reader) error {
 		managementKeyType = alg3DES
 		challengeLength = 8
 	}
+	// Treat a length mismatch as an authentication failure, matching a wrong
+	// key of the expected length.
 	if len(key) != managementKeyLengthMap[managementKeyType] {
-		return fmt.Errorf("invalid management key length: %d bytes (expected %d)", len(key), managementKeyLengthMap[managementKeyType])
+		return fmt.Errorf("%w: invalid management key length: %d bytes (expected %d)", ErrSecurityStatus, len(key), managementKeyLengthMap[managementKeyType])
 	}
 
 	// request a witness
