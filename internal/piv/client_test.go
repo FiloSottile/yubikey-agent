@@ -98,6 +98,7 @@ var clientTests = []struct {
 	{"InvalidCertificate", testInvalidCertificate},
 	{"MLDSA", testMLDSA},
 	{"UnsupportedAlgorithm", testUnsupportedAlgorithm},
+	{"HasKey", testHasKey},
 }
 
 // TestClient runs clientTests against every fake firmware profile.
@@ -1490,5 +1491,28 @@ func testUnsupportedAlgorithm(t *testing.T, tg target) {
 		TouchPolicy: piv.TouchPolicyAlways,
 	}); err != nil {
 		t.Errorf("GenerateKey of a P-384 key: %v", err)
+	}
+}
+
+func testHasKey(t *testing.T, tg target) {
+	yk := tg.open(t)
+	slot, _ := piv.RetiredKeyManagementSlot(0x82)
+	for _, s := range []piv.Slot{slot, piv.SlotAuthentication} {
+		if has, certain, err := yk.HasKey(s); err != nil || has || certain != tg.atLeast(5, 3) {
+			t.Errorf("HasKey of the empty slot %v = %v, %v, %v, want false, %v", s, has, certain, err, tg.atLeast(5, 3))
+		}
+	}
+	if _, err := yk.GenerateKey(piv.DefaultManagementKey, slot, piv.Key{
+		Algorithm:   piv.AlgorithmEC384,
+		PINPolicy:   piv.PINPolicyOnce,
+		TouchPolicy: piv.TouchPolicyAlways,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if has, certain, err := yk.HasKey(slot); err != nil || !has || !certain {
+		t.Errorf("HasKey of a slot with a key = %v, %v, %v, want true, true", has, certain, err)
+	}
+	if has, _, err := yk.HasKey(piv.SlotAuthentication); err != nil || has {
+		t.Errorf("HasKey of the empty slot %v = %v, %v, want false", piv.SlotAuthentication, has, err)
 	}
 }

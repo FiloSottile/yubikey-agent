@@ -385,6 +385,42 @@ func (yk *YubiKey) KeyInfo(slot Slot) (KeyInfo, error) {
 	return ki, nil
 }
 
+// HasKey reports whether slot holds a private key (with or without a
+// certificate), regardless of its algorithm or policies.
+//
+// On firmware before 5.3.0 (which lacks GET METADATA), HasKey falls back to
+// ATTEST. Because attestation only covers on-card generated keys, a negative
+// result cannot distinguish an empty slot from an imported key, so certain is
+// returned as false.
+func (yk *YubiKey) HasKey(slot Slot) (hasKey, certain bool, err error) {
+	_, err = yk.tx.Transmit(apdu{
+		instruction: insGetMetadata,
+		param2:      byte(slot.Key),
+	})
+	switch {
+	case err == nil:
+		return true, true, nil
+	case errors.Is(err, ErrNotFound):
+		return false, true, nil
+	case !isStatus(err, 0x6d, 0x00):
+		return false, false, fmt.Errorf("command failed: %w", err)
+	}
+	_, err = yk.tx.Transmit(apdu{
+		instruction: insAttest,
+		param1:      byte(slot.Key),
+	})
+	// Any non-OK status word means the slot cannot be attested (empty,
+	// imported key, or firmware without attestation).
+	var status *apduErr
+	switch {
+	case err == nil:
+		return true, true, nil
+	case errors.As(err, &status):
+		return false, false, nil
+	}
+	return false, false, fmt.Errorf("command failed: %w", err)
+}
+
 // Certificate returns the certifiate object stored in a given slot.
 //
 // If a certificate hasn't been set in the provided slot, the returned error
