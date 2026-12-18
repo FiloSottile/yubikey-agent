@@ -94,6 +94,7 @@ var clientTests = []struct {
 	{"BlockedPIN", testBlockedPIN},
 	{"ManagementKeyStored", testManagementKeyStored},
 	{"PINRetries", testPINRetries},
+	{"DefaultPIN", testDefaultPIN},
 	{"Objects", testObjects},
 	{"DeleteObject", testDeleteObject},
 	{"InvalidCertificate", testInvalidCertificate},
@@ -1242,6 +1243,49 @@ func testManagementKeyStored(t *testing.T, tg target) {
 	if err := yk.SetManagementKeyStored(nil); err != nil {
 		t.Errorf("SetManagementKeyStored with the mark set: %v", err)
 	}
+}
+
+func testDefaultPIN(t *testing.T, tg target) {
+	yk := tg.open(t)
+	want := func(what string, pin, puk bool) {
+		t.Helper()
+		gotPIN, errPIN := yk.PINDefault()
+		gotPUK, errPUK := yk.PUKDefault()
+		if !tg.atLeast(5, 3) {
+			if !errors.Is(errPIN, errors.ErrUnsupported) || !errors.Is(errPUK, errors.ErrUnsupported) {
+				t.Errorf("%s, PINDefault() = %v, %v and PUKDefault() = %v, %v, want ErrUnsupported",
+					what, gotPIN, errPIN, gotPUK, errPUK)
+			}
+			return
+		}
+		if errPIN != nil || gotPIN != pin {
+			t.Errorf("%s, PINDefault() = %v, %v, want %v", what, gotPIN, errPIN, pin)
+		}
+		if errPUK != nil || gotPUK != puk {
+			t.Errorf("%s, PUKDefault() = %v, %v, want %v", what, gotPUK, errPUK, puk)
+		}
+	}
+	want("at first", true, true)
+	if err := yk.VerifyPIN("654321"); err == nil {
+		t.Fatal("VerifyPIN worked with a wrong PIN")
+	}
+	want("after a wrong PIN", true, true)
+	if err := yk.SetPIN(piv.DefaultPIN, "hunter22"); err != nil {
+		t.Fatal(err)
+	}
+	want("with another PIN", false, true)
+	if err := yk.SetPUK(piv.DefaultPUK, "hunter33"); err != nil {
+		t.Fatal(err)
+	}
+	want("with another PIN and PUK", false, false)
+	if err := yk.SetPIN("hunter22", piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	want("with the default PIN again", true, false)
+	if err := yk.SetPUK("hunter33", piv.DefaultPUK); err != nil {
+		t.Fatal(err)
+	}
+	want("with the default PIN and PUK again", true, true)
 }
 
 // testPINRetries verifies that PINRetries reports remaining tries even while
