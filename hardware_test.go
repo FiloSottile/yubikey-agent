@@ -41,6 +41,7 @@ var hardwareTests = []struct {
 	{"SetupOtherTool", testSetupOtherTool},
 	{"SetupInterrupted", testSetupInterrupted},
 	{"SetupKeyNoCertificate", testSetupKeyNoCertificate},
+	{"SetupOtherKey", testSetupOtherKey},
 	{"SetupChangedPIN", testSetupChangedPIN},
 	{"SetupChangedPUK", testSetupChangedPUK},
 }

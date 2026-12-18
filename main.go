@@ -375,8 +375,16 @@ func cardKeys(yk *piv.YubiKey) ([]*cardKey, error) {
 		}
 		keys = append(keys, k)
 	}
+	// Prefer yubikey-agent keys over third-party keys of the same type.
+	rank := func(k *cardKey) int {
+		r := 2 * keyRank(k.public.Type())
+		if !ownCertificate(k.cert) {
+			r++
+		}
+		return r
+	}
 	slices.SortStableFunc(keys, func(a, b *cardKey) int {
-		return cmp.Compare(keyRank(a.public.Type()), keyRank(b.public.Type()))
+		return cmp.Compare(rank(a), rank(b))
 	})
 	return keys, nil
 }
