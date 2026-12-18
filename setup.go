@@ -124,15 +124,20 @@ var errBlocked = errors.New("‼️  The PIN of this YubiKey is blocked after to
 type setupState int
 
 const (
-	setupNew     setupState = iota // default management key; needs full setup
+	setupNew     setupState = iota // default PIN and management key; needs full setup
 	setupDone                      // already configured, nothing to add
-	setupPartial                   // PIN-protected management key with missing keys or pivman flag
+	setupPartial                   // existing PIN or non-default management key; complete setup
 )
 
-// inspect determines what setup needs to do using only unauthenticated reads,
-// also returning any usable keys already on the card. Must be called inside a
-// transaction.
-func inspect(yk *piv.YubiKey, weak bool) (setupState, []*cardKey, error) {
+// inspect determines what setup needs to do and returns any usable keys
+// already on the card. retries is the remaining PIN retry count (negative if
+// unknown). Must be called inside a transaction.
+//
+// If nothing needs to be added, inspect returns setupDone without performing
+// any authentication. Otherwise it returns setupPartial whenever the card
+// appears to already have a user PIN (pivman flag, yubikey-agent key,
+// non-default management key, or non-default PIN), and setupNew otherwise.
+func inspect(yk *piv.YubiKey, weak bool, retries int) (setupState, []*cardKey, error) {
 	marked, err := yk.ManagementKeyStored()
 	if err != nil {
 		return 0, nil, fmt.Errorf("Failed to read the YubiKey Manager data: %w", err)
@@ -159,13 +164,46 @@ func inspect(yk *piv.YubiKey, weak bool) (setupState, []*cardKey, error) {
 	// Probing the default management key does not consume any retry counter.
 	err = yk.AuthenticateManagementKey(piv.DefaultManagementKey)
 	switch {
-	case err == nil:
-		return setupNew, keys, nil
-	case !errors.Is(err, piv.ErrSecurityStatus):
+	case errors.Is(err, piv.ErrSecurityStatus):
+		// The management key may still be stored in PIN-protected metadata
+		// without the pivman flag.
+		return setupPartial, keys, nil
+	case err != nil:
 		return 0, nil, fmt.Errorf("Failed to check the Management Key: %w", err)
-	default:
-		return 0, nil, errManagementKey
 	}
+	isDefault, err := defaultPIN(yk, retries)
+	if err != nil {
+		return 0, nil, fmt.Errorf("Failed to check the PIN: %w", err)
+	}
+	if !isDefault {
+		return setupPartial, keys, nil
+	}
+	return setupNew, keys, nil
+}
+
+// defaultPIN reports whether the YubiKey's PIN is still the factory default.
+// retries is the remaining PIN retry count (negative if unknown).
+//
+// Firmware >= 5.3.0 answers via GET METADATA without consuming a retry. Older
+// firmware falls back to trying DefaultPIN (skipping the probe if only one
+// retry remains).
+func defaultPIN(yk *piv.YubiKey, retries int) (bool, error) {
+	if retries == 0 {
+		return false, nil
+	}
+	isDefault, err := yk.PINDefault()
+	if !errors.Is(err, errors.ErrUnsupported) {
+		return isDefault, err
+	}
+	if retries == 1 {
+		return false, nil
+	}
+	err = yk.VerifyPIN(piv.DefaultPIN)
+	var wrong piv.AuthErr
+	if errors.As(err, &wrong) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // keySet tracks which SSH key types yubikey-agent has already provisioned on a
@@ -316,10 +354,11 @@ func addKeys(yk *piv.YubiKey, managementKey []byte, weak bool) ([]*cardKey, erro
 // credentials or keys), or prints the public keys of an already configured
 // YubiKey (returning printed=true when no authentication was performed).
 func runSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte, error)) (printed bool, err error) {
-	if _, err := beginYK(yk); err != nil {
+	st, err := beginYK(yk)
+	if err != nil {
 		return false, fmt.Errorf("Failed to access the YubiKey: %w", err)
 	}
-	state, keys, err := inspect(yk, weak)
+	state, keys, err := inspect(yk, weak, pinRetries(yk, st))
 	yk.End()
 	if err != nil {
 		return false, err
@@ -435,7 +474,7 @@ func newSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte,
 		return nil, fmt.Errorf("Failed to access the YubiKey: %w", err)
 	}
 	defer yk.End()
-	if err := setCredentials(yk, string(pin), key); err != nil {
+	if err := setCredentials(yk, string(pin), key, out); err != nil {
 		return nil, err
 	}
 	// Verify the new PIN so addKeys can seal hybrid stored keys.
@@ -445,15 +484,16 @@ func newSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte,
 	return addKeys(yk, key, weak)
 }
 
-// setCredentials rotates the default PIN and PUK to pin and replaces the
-// default management key with key (storing it in PIN-protected metadata). Must
-// be called inside a transaction.
+// setCredentials rotates the default PIN (and PUK, if still default) to pin
+// and replaces the default management key with key (storing it in
+// PIN-protected metadata). If the PUK is already non-default, it is left
+// unchanged and a notice is written to out. Must be called inside a
+// transaction.
 //
-// PIN and PUK are changed first so a wrong default or rejected new value
-// leaves the card unmodified, and the management key is stored and flagged
-// before being activated so an unplug cannot orphan it. On failure, any
-// changed PIN or PUK is rolled back to its default.
-func setCredentials(yk *piv.YubiKey, pin string, key []byte) (err error) {
+// PIN and PUK are changed before the management key so a rejected new PIN
+// leaves the card unmodified; on failure, any changed PIN or PUK is rolled
+// back to its default.
+func setCredentials(yk *piv.YubiKey, pin string, key []byte, out io.Writer) (err error) {
 	var changedPIN, changedPUK bool
 	defer func() {
 		if err == nil {
@@ -475,13 +515,48 @@ func setCredentials(yk *piv.YubiKey, pin string, key []byte) (err error) {
 		return errCredential("PIN", err)
 	}
 	changedPIN = true
-	if err := yk.SetPUK(piv.DefaultPUK, pin); err != nil {
-		return errCredential("PUK", err)
+	if changedPUK, err = setPUK(yk, pin, out); err != nil {
+		return err
 	}
-	changedPUK = true
-	if err := yk.SetMetadata(piv.DefaultManagementKey, &piv.Metadata{
-		ManagementKey: &key,
-	}); err != nil {
+	return storeManagementKey(yk, &piv.Metadata{}, key)
+}
+
+const pukNotice = "⚠️  The PUK was not the default one, so setup couldn't set it."
+
+// setPUK changes the default PUK to pin, or leaves a non-default PUK intact
+// and writes pukNotice to out. Must be called inside a transaction.
+//
+// Firmware >= 5.3.0 checks PUKDefault without consuming a retry; older
+// firmware attempts SetPUK with DefaultPUK (spending one PUK retry if it was
+// already changed).
+func setPUK(yk *piv.YubiKey, pin string, out io.Writer) (changed bool, err error) {
+	isDefault, err := yk.PUKDefault()
+	if err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		return false, fmt.Errorf("Failed to check the PUK: %w", err)
+	}
+	if err == nil && !isDefault {
+		fmt.Fprintln(out, pukNotice)
+		return false, nil
+	}
+	err = yk.SetPUK(piv.DefaultPUK, pin)
+	var wrong piv.AuthErr
+	if errors.As(err, &wrong) {
+		fmt.Fprintln(out, pukNotice)
+		return false, nil
+	}
+	if err != nil {
+		return false, errCredential("PUK", err)
+	}
+	return true, nil
+}
+
+// storeManagementKey replaces the default management key with key, storing it
+// in m (PIN-protected metadata) and setting the pivman flag before activating
+// it so an unplug cannot orphan the key. Must be called inside a transaction,
+// with the PIN verified if m already exists on the card.
+func storeManagementKey(yk *piv.YubiKey, m *piv.Metadata, key []byte) error {
+	m.ManagementKey = &key
+	if err := yk.SetMetadata(piv.DefaultManagementKey, m); err != nil {
 		return fmt.Errorf("Failed to store the Management Key on the device: %w", err)
 	}
 	if err := yk.SetManagementKeyStored(piv.DefaultManagementKey); err != nil {
@@ -493,8 +568,9 @@ func setCredentials(yk *piv.YubiKey, pin string, key []byte) (err error) {
 	return nil
 }
 
-// completeSetup prompts for the PIN to read the stored management key, sets
-// the pivman flag, and provisions any missing keys.
+// completeSetup prompts for the existing PIN and provisions whatever is
+// missing: keys, the pivman flag, and a stored management key (if the card
+// still uses the default management key).
 func completeSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte, error)) ([]*cardKey, error) {
 	fmt.Fprintln(out, "🔐 This YubiKey is partially set up.")
 	fmt.Fprintln(out, "To complete setup, enter the PIN or Ctrl-C to stop (no keys will be deleted).")
@@ -546,13 +622,31 @@ func completeSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]
 		if err != nil {
 			return nil, fmt.Errorf("Failed to read the Management Key from the device: %w", err)
 		}
-		if m.ManagementKey == nil {
-			return nil, errManagementKey
-		}
-		key := *m.ManagementKey
 
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "🧪 Reticulating splines...")
+		if m.ManagementKey == nil {
+			// No stored management key; if the default management key still
+			// works, rotate the PUK (if default) and management key now.
+			err := yk.AuthenticateManagementKey(piv.DefaultManagementKey)
+			if errors.Is(err, piv.ErrSecurityStatus) {
+				return nil, errManagementKey
+			} else if err != nil {
+				return nil, fmt.Errorf("Failed to check the Management Key: %w", err)
+			}
+			key := make([]byte, 24)
+			if _, err := rand.Read(key); err != nil {
+				return nil, err
+			}
+			if _, err := setPUK(yk, string(pin), out); err != nil {
+				return nil, err
+			}
+			if err := storeManagementKey(yk, m, key); err != nil {
+				return nil, err
+			}
+			return addKeys(yk, key, weak)
+		}
+		key := *m.ManagementKey
 		// Finish rotating the management key if a previous setup was
 		// interrupted after storing and flagging it.
 		if err := yk.AuthenticateManagementKey(key); errors.Is(err, piv.ErrSecurityStatus) {
