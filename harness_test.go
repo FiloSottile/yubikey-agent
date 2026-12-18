@@ -69,6 +69,7 @@ type env struct {
 	logs    bytes.Buffer
 	pin     string   // PIN configured during setup
 	answers []string // queued responses for upcoming PIN prompts
+	saved   string   // keyring-saved PIN returned silently unless wrong is true
 
 	weakKey    bool   // pass -include-weak-compatibility-key to setup
 	onSetupPIN func() // called while setup waits for the user to type a PIN
@@ -615,6 +616,9 @@ func (e *env) prompt(serial uint32, retries int, wrong bool) (string, error) {
 		f()
 		e.mu.Lock()
 	}
+	if e.saved != "" && !wrong {
+		return e.saved, nil
+	}
 	answer := e.pin
 	if len(e.answers) > 0 {
 		answer, e.answers = e.answers[0], e.answers[1:]
@@ -637,6 +641,14 @@ func (e *env) answer(pins ...string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.answers = pins
+}
+
+// save configures the prompt to return pin silently unless wrong is true,
+// simulating a PIN cached in the OS keyring by pinentry.
+func (e *env) save(pin string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.saved = pin
 }
 
 // prompts returns the remaining-retry counts passed to every PIN prompt so far.

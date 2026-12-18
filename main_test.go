@@ -286,6 +286,27 @@ func TestSameWrongPIN(t *testing.T) {
 	})
 }
 
+// TestSavedWrongPIN verifies that a stale keyring PIN only consumes one retry
+// across repeated signing requests when the user cancels the retry prompt.
+func TestSavedWrongPIN(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.setup("hunter22")[0]
+		e.save("hunter33")
+		e.answer(cancel, cancel, cancel)
+		for range 3 {
+			if err := e.sign(key); err == nil {
+				t.Error("the agent signed with a wrong PIN")
+			}
+		}
+		if err := e.sign(key); err != nil {
+			t.Fatalf("signature after three with a saved wrong PIN: %v", err)
+		}
+		if got := e.prompts(); !slices.Equal(got, []int{3, 2, 2, 2, 2}) {
+			t.Errorf("the PIN prompts had %v tries left, want 3 and then 2", got)
+		}
+	})
+}
+
 // TestBlockedPIN verifies that a blocked PIN notifies the user and suppresses
 // further PIN prompts.
 func TestBlockedPIN(t *testing.T) {
