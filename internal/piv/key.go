@@ -402,7 +402,7 @@ func (yk *YubiKey) HasKey(slot Slot) (hasKey, certain bool, err error) {
 		return true, true, nil
 	case errors.Is(err, ErrNotFound):
 		return false, true, nil
-	case !isStatus(err, 0x6d, 0x00):
+	case !noMetadata(err):
 		return false, false, fmt.Errorf("command failed: %w", err)
 	}
 	_, err = yk.tx.Transmit(apdu{
@@ -718,7 +718,7 @@ func (yk *YubiKey) PINPolicy(slot Slot) (PINPolicy, error) {
 	if err == nil {
 		return info.PINPolicy, nil
 	}
-	if !isStatus(err, 0x6d, 0x00) {
+	if !noMetadata(err) {
 		return 0, fmt.Errorf("get key info: %v", err)
 	}
 	cert, err := ykAttest(yk.tx, slot)

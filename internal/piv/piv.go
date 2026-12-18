@@ -416,7 +416,7 @@ func (yk *YubiKey) PINStatus() (PINStatus, error) {
 func (yk *YubiKey) PINRetries() (int, error) {
 	// https://developers.yubico.com/PIV/Introduction/Yubico_extensions.html#_get_metadata
 	resp, err := yk.tx.Transmit(apdu{instruction: insGetMetadata, param2: 0x80})
-	if isStatus(err, 0x6d, 0x00) {
+	if noMetadata(err) {
 		return 0, fmt.Errorf("PIN metadata: %w", errors.ErrUnsupported)
 	}
 	if err != nil {
@@ -558,7 +558,7 @@ func ykAuthenticate(tx *scTx, key []byte, rand io.Reader) error {
 	}
 	resp, err := tx.Transmit(cmd)
 	switch {
-	case isStatus(err, 0x6d, 0x00):
+	case noMetadata(err):
 		managementKeyType = alg3DES
 	case err != nil:
 		return fmt.Errorf("determining key management type: %w", err)
@@ -740,6 +740,13 @@ func ykSetManagementKey(tx *scTx, key []byte, touch bool) error {
 		return fmt.Errorf("command failed: %w", err)
 	}
 	return nil
+}
+
+// noMetadata reports whether err indicates that the card does not support
+// GET METADATA: SW 6D00 (instruction not supported, as on firmware < 5.3.0)
+// or SW 6A81 (function not supported, per github.com/igloo22225/lugh).
+func noMetadata(err error) bool {
+	return isStatus(err, 0x6d, 0x00) || isStatus(err, 0x6a, 0x81)
 }
 
 // isStatus reports whether err wraps an apduErr with status word sw1/sw2.
