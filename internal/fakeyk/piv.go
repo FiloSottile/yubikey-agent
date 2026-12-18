@@ -11,6 +11,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/des"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -58,6 +59,7 @@ const (
 	algECCP256 = 0x11
 	algECCP384 = 0x14
 	algEd25519 = 0xe0
+	algX25519  = 0xe1
 	algMLDSA44 = 0xe2
 	algMLDSA65 = 0xe3
 	algMLDSA87 = 0xe4
@@ -159,7 +161,14 @@ type slot struct {
 	pinPolicy   byte
 	touchPolicy byte
 	origin      byte
-	key         crypto.Signer
+	key         privateKey
+}
+
+// privateKey is a slot key: either a crypto.Signer or an *ecdh.PrivateKey
+// (X25519 keys can be generated and reported in metadata/attestation, but ECDH
+// operations are not modeled).
+type privateKey interface {
+	Public() crypto.PublicKey
 }
 
 // attestationKey is shared across all Cards in the process to avoid repeated
@@ -555,6 +564,8 @@ func (c *Card) authenticate(alg, key byte, data []byte) ([]byte, uint16, error) 
 
 	var sig []byte
 	switch k := s.key.(type) {
+	case *ecdh.PrivateKey:
+		return nil, 0, notModeled("private key operation with an X25519 key")
 	case *ecdsa.PrivateKey:
 		sig, err = ecdsa.SignASN1(rand.Reader, k, msg)
 	case ed25519.PrivateKey:
@@ -598,6 +609,8 @@ func publicKeyData(key crypto.PublicKey) []byte {
 		return encodeTLV(0x86, elliptic.Marshal(k.Curve, k.X, k.Y))
 	case ed25519.PublicKey:
 		return encodeTLV(0x86, k)
+	case *ecdh.PublicKey:
+		return encodeTLV(0x86, k.Bytes())
 	case *mldsa.PublicKey:
 		return encodeTLV(0x87, k.Bytes())
 	case *rsa.PublicKey:
@@ -666,13 +679,15 @@ func (c *Card) generate(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 		s.key, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	case s.alg == algEd25519 && c.fw.ed25519:
 		_, s.key, err = ed25519.GenerateKey(rand.Reader)
+	case s.alg == algX25519 && c.fw.ed25519:
+		s.key, err = ecdh.X25519().GenerateKey(rand.Reader)
 	case s.alg == algMLDSA44 && c.fw.mldsa:
 		s.key, err = mldsa.GenerateKey(mldsa.MLDSA44())
 	case s.alg == algMLDSA65 && c.fw.mldsa:
 		s.key, err = mldsa.GenerateKey(mldsa.MLDSA65())
 	case s.alg == algMLDSA87 && c.fw.mldsa:
 		s.key, err = mldsa.GenerateKey(mldsa.MLDSA87())
-	case s.alg == algEd25519, s.alg == 0xee, s.alg == algMLDSA44, s.alg == algMLDSA65, s.alg == algMLDSA87:
+	case s.alg == algEd25519, s.alg == algX25519, s.alg == 0xee, s.alg == algMLDSA44, s.alg == algMLDSA65, s.alg == algMLDSA87:
 		return nil, swIncorrectData, nil
 	default:
 		return nil, 0, notModeled("key generation with algorithm %#02x on firmware %v", s.alg, c.fw)
