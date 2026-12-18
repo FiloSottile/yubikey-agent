@@ -123,6 +123,8 @@ type Firmware struct {
 	// modifying or deleting an object crashes if a newer object exceeds this
 	// size. Zero disables the bug.
 	fragileObject int
+	// longPIN requires new PINs and PUKs to be 8 characters (YubiKey 5 FIPS).
+	longPIN bool
 }
 
 // Supported firmware profiles.
@@ -174,6 +176,17 @@ var Firmware600Beta = func() *Firmware {
 	fw.prerelease = true
 	fw.tdesManagementKey = false
 	fw.mldsa = true
+	return &fw
+}()
+
+// Firmware574FIPS extends [Firmware571] with the YubiKey 5 FIPS rule that a
+// new PIN or PUK must be 8 characters (returning SW 6985 otherwise), based on
+// github.com/igloo22225/lugh rather than direct hardware observation. It is
+// omitted from [Firmwares] and used only by tests that request it explicitly.
+var Firmware574FIPS = func() *Firmware {
+	fw := *Firmware571
+	fw.version = [3]byte{5, 7, 4}
+	fw.longPIN = true
 	return &fw
 }()
 
