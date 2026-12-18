@@ -272,6 +272,53 @@ func TestSetupBadPIN(t *testing.T) {
 	})
 }
 
+// unchanged verifies that the YubiKey still has no keys, the default
+// management key, no pivman flag, and the given PIN and PUK.
+func (e *env) unchanged(pin, puk string) {
+	e.t.Helper()
+	if certs := e.certificates(); len(certs) != 0 {
+		e.t.Errorf("setup made %d keys", len(certs))
+	}
+	if e.marked() {
+		e.t.Error("setup marked the management key as stored")
+	}
+	yk := e.otherProgram()
+	if err := yk.Begin(); err != nil {
+		e.t.Fatal(err)
+	}
+	defer yk.End()
+	if err := yk.AuthenticateManagementKey(piv.DefaultManagementKey); err != nil {
+		e.t.Errorf("the default management key after setup: %v", err)
+	}
+	if err := yk.VerifyPIN(pin); err != nil {
+		e.t.Errorf("the PIN after setup: %v", err)
+	}
+	if err := yk.SetPUK(puk, puk); err != nil {
+		e.t.Errorf("the PUK after setup: %v", err)
+	}
+}
+
+func TestSetupFull(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		yk := e.open()
+		// Fill storage with unrelated objects (fakeyk accepts arbitrary object IDs).
+		id := uint32(0x5fff10)
+		for size := 2800; size > 0; {
+			if err := yk.SetObject(piv.DefaultManagementKey, id, make([]byte, size)); err != nil {
+				size /= 2
+				continue
+			}
+			id++
+		}
+		yk.Close()
+
+		if out, err := e.typeSetup("hunter22", "hunter22"); err == nil {
+			t.Fatalf("setup worked on a full YubiKey:\n%s", out)
+		}
+		e.unchanged(piv.DefaultPIN, piv.DefaultPUK)
+	})
+}
+
 // TestSetupReset verifies that reset requires explicit confirmation and allows
 // re-running setup to generate a new key and PIN.
 func TestSetupReset(t *testing.T) {
