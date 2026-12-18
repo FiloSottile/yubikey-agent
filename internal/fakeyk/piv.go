@@ -367,6 +367,9 @@ func (c *Card) changeReference(p1, p2 byte, data []byte) ([]byte, uint16, error)
 		}
 		return nil, swIncorrectData, nil
 	}
+	if c.fw.longPIN && bytes.IndexByte(new[:], 0xff) != -1 {
+		return nil, swConditionsNotMet, nil
+	}
 	if p2 == keyPUK && bytes.IndexByte(new[:], 0xff) != -1 {
 		return nil, 0, notModeled("CHANGE REFERENCE DATA with a PUK of less than eight characters")
 	}
