@@ -13,6 +13,7 @@ import (
 	"crypto/mldsa"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -165,14 +166,27 @@ func testSetupOtherTool(t *testing.T, e *env) {
 }
 
 // TestSetupUnknownManagementKey verifies that setup fails before prompting for
-// a PIN when the management key is neither the default nor PIN-protected.
+// a PIN when the management key is neither the default nor PIN-protected,
+// regardless of key length.
 func TestSetupUnknownManagementKey(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
+	for _, size := range []int{24, 16, 32} {
+		t.Run(fmt.Sprintf("%d bytes", size), func(t *testing.T) {
+			eachFirmware(t, func(t *testing.T, e *env) { testSetupUnknownManagementKey(t, e, size) })
+		})
+	}
+}
+
+func testSetupUnknownManagementKey(t *testing.T, e *env, size int) {
+	{
+		// AES-128 and AES-256 management keys require firmware >= 5.4.
+		if v := e.version; size != 24 && (v.Major < 5 || v.Major == 5 && v.Minor < 4) {
+			t.Skip("this firmware has no AES management keys")
+		}
 		yk, err := openYK(&e.agent.client, piv.Exclusive)
 		if err != nil {
 			t.Fatal(err)
 		}
-		key := make([]byte, 24)
+		key := make([]byte, size)
 		rand.Read(key)
 		if err := yk.SetManagementKey(piv.DefaultManagementKey, key); err != nil {
 			t.Fatal(err)
@@ -190,7 +204,7 @@ func TestSetupUnknownManagementKey(t *testing.T) {
 		if asked {
 			t.Error("setup asked for a PIN that it has no use for")
 		}
-	})
+	}
 }
 
 // TestSetupNextToAgent verifies that setup coexists with a running agent,
