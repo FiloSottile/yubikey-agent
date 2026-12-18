@@ -576,10 +576,14 @@ func TestSetupFull(t *testing.T) {
 		}
 		yk.Close()
 
-		if out, err := e.typeSetup("hunter22", "hunter22"); err == nil {
+		out, err := e.typeSetup("hunter22", "hunter22")
+		if err == nil {
 			t.Fatalf("setup worked on a full YubiKey:\n%s", out)
 		}
-		e.unchanged(piv.DefaultPIN, piv.DefaultPUK)
+		if !strings.Contains(err.Error(), pinNotice) {
+			t.Errorf("setup doesn't say that it changed the PIN: %v", err)
+		}
+		e.unchanged("hunter22", "hunter22")
 	})
 }
 
