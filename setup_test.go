@@ -12,8 +12,12 @@ import (
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"errors"
 	"fmt"
+	"math/big"
 	"slices"
 	"strings"
 	"testing"
@@ -404,6 +408,138 @@ func TestSetupFull(t *testing.T) {
 		}
 		e.unchanged(piv.DefaultPIN, piv.DefaultPUK)
 	})
+}
+
+// TestSetupNearlyFull varies the card's remaining free space in 24-byte steps
+// and verifies that running out of storage at any point during setup never
+// loses the management key.
+func TestSetupNearlyFull(t *testing.T) {
+	for _, fw := range fakeyk.Firmwares() {
+		t.Run(fw.String(), func(t *testing.T) {
+			// Step in increments smaller than the stored management key so
+			// every failure point is covered.
+			for free := 0; ; free += 24 {
+				e := newEnv(t, fw)
+				yk := e.open()
+				// Reserve free bytes with temporary objects, fill the remaining
+				// storage, then delete the reserved objects.
+				id := uint32(0x5fff10)
+				var reserved []uint32
+				for left := free; left > 0; left -= min(left, 2800) {
+					if err := yk.SetObject(piv.DefaultManagementKey, id, make([]byte, min(left, 2800))); err != nil {
+						t.Fatal(err)
+					}
+					reserved = append(reserved, id)
+					id++
+				}
+				for size := 2800; size > 0; {
+					if err := yk.SetObject(piv.DefaultManagementKey, id, make([]byte, size)); err != nil {
+						size /= 2
+						continue
+					}
+					id++
+				}
+				for _, id := range reserved {
+					if err := yk.DeleteObject(piv.DefaultManagementKey, id); err != nil {
+						t.Fatal(err)
+					}
+				}
+				yk.Close()
+
+				out, err := e.typeSetup("hunter22", "hunter22")
+				if err == nil {
+					e.mu.Lock()
+					e.pin = "hunter22"
+					e.mu.Unlock()
+					e.signEach(publicKeys(out))
+					return
+				}
+				yk = e.open()
+				pin := piv.DefaultPIN
+				if yk.VerifyPIN(pin) != nil {
+					pin = "hunter22"
+				}
+				err = yk.AuthenticateManagementKey(piv.DefaultManagementKey)
+				if err != nil {
+					var m *piv.Metadata
+					if m, err = yk.Metadata(pin); err == nil && m.ManagementKey != nil {
+						err = yk.AuthenticateManagementKey(*m.ManagementKey)
+					} else if err == nil {
+						err = errors.New("no management key is stored")
+					}
+				}
+				yk.Close()
+				if err != nil {
+					t.Fatalf("with room for %d bytes: the management key is neither the default nor the stored one: %v\n%s", free, err, out)
+				}
+			}
+		})
+	}
+}
+
+// TestSetupLargeObject upgrades an older setup after another tool wrote a
+// large (>2805-byte) certificate after the stored management key, ensuring
+// setup does not trigger the firmware < 5.4.3 object-deletion bug.
+func TestSetupLargeObject(t *testing.T) { eachFirmware(t, testSetupLargeObject) }
+
+func testSetupLargeObject(t *testing.T, e *env) {
+	old := e.olderSetup("hunter22")
+	yk := e.open()
+	m, err := yk.Metadata("hunter22")
+	if err != nil || m.ManagementKey == nil {
+		t.Fatalf("Metadata() = %+v, %v, want the management key", m, err)
+	}
+	key := *m.ManagementKey
+	slot, _ := piv.RetiredKeyManagementSlot(0x95)
+	pub, err := yk.GenerateKey(key, slot, piv.Key{
+		Algorithm:   piv.AlgorithmEC256,
+		PINPolicy:   piv.PINPolicyOnce,
+		TouchPolicy: piv.TouchPolicyNever,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{Organization: []string{"another tool"}},
+		ExtraExtensions: []pkix.Extension{{
+			Id:    asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 55555, 1},
+			Value: make([]byte, 2650),
+		}},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, pub, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.SetCertificate(key, slot, cert); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+
+	keys := e.setup("hunter22")
+	if got, want := keyTypes(keys), append(e.defaultTypes(), old.Type()); !slices.Equal(got, want) {
+		t.Fatalf("setup printed keys of types %v, want %v", got, want)
+	}
+	if got := e.managementKey("hunter22"); !bytes.Equal(got, key) {
+		t.Error("the stored management key changed")
+	}
+	yk = e.otherProgram()
+	if err := yk.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.AuthenticateManagementKey(key); err != nil {
+		t.Errorf("the stored management key after setup: %v", err)
+	}
+	yk.End()
+	e.signEach(keys)
 }
 
 // unplugBackend unplugs card once *left APDUs have been transmitted.
