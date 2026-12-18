@@ -46,6 +46,8 @@ func notModeled(format string, args ...any) error {
 // On YubiKey 4 (< 5.0), modifying or deleting a data object crashes the card
 // if another object larger than 2805 bytes was written after it. The target
 // object is deleted (even on an overwrite) while other objects remain intact.
+// YubiKey 5 firmware before 5.4.3 is reported to exhibit the same bug (see
+// [piv.YubiKey.SetObject]), though fakeyk does not include a profile for it.
 // The fake reproduces this bug with three simplifications:
 //
 //   - The current connection fails permanently, while a new connection can

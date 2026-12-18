@@ -660,8 +660,8 @@ func makeKey(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, keyType strin
 	}
 
 	// Write the certificate last so the slot is not served before the stored
-	// key exists, and because YubiKey 4 cannot safely modify earlier objects
-	// after writing a large hybrid certificate.
+	// key exists, and because firmware < 5.4.3 cannot safely modify earlier
+	// objects after writing a large hybrid certificate (see piv.YubiKey.SetObject).
 	cert, err := newUnsignedCertificate(pub, extensions...)
 	if err != nil {
 		return nil, err
