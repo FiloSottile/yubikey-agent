@@ -12,11 +12,13 @@ import (
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"filippo.io/yubikey-agent/internal/fakeyk"
 	"filippo.io/yubikey-agent/internal/piv"
 	"filippo.io/yubikey-agent/internal/pivhybrid"
 	"filippo.io/yubikey-agent/internal/ssh"
@@ -272,6 +274,41 @@ func TestSetupBadPIN(t *testing.T) {
 	})
 }
 
+func TestSetupChangedPIN(t *testing.T) { eachFirmware(t, testSetupChangedPIN) }
+
+func testSetupChangedPIN(t *testing.T, e *env) {
+	yk := e.open()
+	if err := yk.SetPIN(piv.DefaultPIN, "hunter22"); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+
+	out, err := e.typeSetup("hunter33", "hunter33")
+	if err == nil || !strings.Contains(err.Error(), "The default PIN did not work") {
+		t.Errorf("setup: %v, want it to say that the default PIN did not work\n%s", err, out)
+	}
+	if out, err := e.typeSetup("hunter22"); err == nil {
+		t.Errorf("a second setup worked with the PIN of the YubiKey:\n%s", out)
+	}
+	e.unchanged("hunter22", piv.DefaultPUK)
+}
+
+func TestSetupChangedPUK(t *testing.T) { eachFirmware(t, testSetupChangedPUK) }
+
+func testSetupChangedPUK(t *testing.T, e *env) {
+	yk := e.open()
+	if err := yk.SetPUK(piv.DefaultPUK, "hunter22"); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+
+	out, err := e.typeSetup("hunter33", "hunter33")
+	if err == nil || !strings.Contains(err.Error(), "The default PUK did not work") {
+		t.Errorf("setup: %v, want it to say that the default PUK did not work\n%s", err, out)
+	}
+	e.unchanged(piv.DefaultPIN, "hunter22")
+}
+
 // unchanged verifies that the YubiKey still has no keys, the default
 // management key, no pivman flag, and the given PIN and PUK.
 func (e *env) unchanged(pin, puk string) {
@@ -298,6 +335,18 @@ func (e *env) unchanged(pin, puk string) {
 	}
 }
 
+func TestSetupRejectedPIN(t *testing.T) {
+	e := newEnv(t, fakeyk.Firmware574FIPS)
+	out, err := e.typeSetup("hunter", "hunter")
+	if err == nil || !strings.Contains(err.Error(), "did not accept the new PIN") {
+		t.Errorf("setup: %v, want it to say that the YubiKey did not accept the PIN\n%s", err, out)
+	}
+	e.unchanged(piv.DefaultPIN, piv.DefaultPUK)
+
+	keys := e.setup("hunter22")
+	e.signEach(keys)
+}
+
 func TestSetupFull(t *testing.T) {
 	eachFirmware(t, func(t *testing.T, e *env) {
 		yk := e.open()
@@ -317,6 +366,113 @@ func TestSetupFull(t *testing.T) {
 		}
 		e.unchanged(piv.DefaultPIN, piv.DefaultPUK)
 	})
+}
+
+// unplugBackend unplugs card once *left APDUs have been transmitted.
+type unplugBackend struct {
+	piv.Backend
+	card *fakeyk.Card
+	left *int
+}
+
+func (b unplugBackend) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
+	c, err := b.Backend.Connect(reader, mode)
+	if err != nil {
+		return nil, err
+	}
+	return unplugConn{c, b}, nil
+}
+
+type unplugConn struct {
+	piv.Conn
+	b unplugBackend
+}
+
+func (c unplugConn) Transmit(cmd []byte) ([]byte, error) {
+	if *c.b.left == 0 {
+		c.b.card.Unplug()
+	}
+	*c.b.left--
+	return c.Conn.Transmit(cmd)
+}
+
+// TestSetupUnplugged interrupts setup at every APDU before the pivman flag
+// (and periodically after), verifying that the management key is never lost,
+// a retry never finishes with the default PIN or PUK, and retrying after the
+// pivman flag always succeeds.
+func TestSetupUnplugged(t *testing.T) {
+	for _, fw := range fakeyk.Firmwares() {
+		t.Run(fw.String(), func(t *testing.T) {
+			// Test every APDU up to the pivman flag, then sample every 7th APDU
+			// during key generation.
+			step := 1
+			for n := 0; ; n += step {
+				e := newEnv(t, fw)
+				left := n
+				backend := e.agent.client.Backend
+				e.agent.client.Backend = unplugBackend{backend, e.card, &left}
+				out, err := e.typeSetup("hunter22", "hunter22")
+				e.agent.client.Backend = backend
+				if left >= 0 {
+					if err != nil {
+						t.Fatalf("setup: %v\n%s", err, out)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatalf("setup worked although the YubiKey was unplugged at command %d:\n%s", n, out)
+				}
+				e.card.Plug()
+
+				yk := e.open()
+				pin := piv.DefaultPIN
+				if yk.VerifyPIN(pin) != nil {
+					pin = "hunter22"
+				}
+				err = yk.AuthenticateManagementKey(piv.DefaultManagementKey)
+				if err != nil {
+					var m *piv.Metadata
+					if m, err = yk.Metadata(pin); err == nil && m.ManagementKey != nil {
+						err = yk.AuthenticateManagementKey(*m.ManagementKey)
+					} else if err == nil {
+						err = errors.New("no management key is stored")
+					}
+				}
+				marked, markErr := yk.ManagementKeyStored()
+				yk.Close()
+				if markErr != nil {
+					t.Fatal(markErr)
+				}
+				if marked {
+					step = 7
+				}
+				if err != nil {
+					t.Fatalf("unplugged at command %d: the management key is neither the default nor the stored one: %v", n, err)
+				}
+
+				// Once the pivman flag is written, a retry must finish setup.
+				out, err = e.typeSetup("hunter22", "hunter22")
+				if err != nil {
+					if marked {
+						t.Errorf("unplugged at command %d: the second setup failed: %v\n%s", n, err, out)
+					}
+					continue
+				}
+				yk = e.open()
+				if yk.VerifyPIN(piv.DefaultPIN) == nil {
+					t.Errorf("unplugged at command %d: the second setup finished with the default PIN", n)
+				}
+				if yk.SetPUK(piv.DefaultPUK, piv.DefaultPUK) == nil {
+					t.Errorf("unplugged at command %d: the second setup finished with the default PUK", n)
+				}
+				yk.Close()
+				e.mu.Lock()
+				e.pin = "hunter22"
+				e.mu.Unlock()
+				e.signEach(publicKeys(out))
+			}
+		})
+	}
 }
 
 // TestSetupReset verifies that reset requires explicit confirmation and allows
