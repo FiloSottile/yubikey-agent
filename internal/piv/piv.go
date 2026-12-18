@@ -598,7 +598,7 @@ func ykAuthenticate(tx *scTx, key []byte, rand io.Reader) error {
 	if err != nil {
 		return fmt.Errorf("get auth challenge: %w", err)
 	}
-	if n := len(resp); n < 12 {
+	if n := len(resp); n < 4+int(challengeLength) {
 		return fmt.Errorf("challenge didn't return enough bytes: %d", n)
 	}
 	if !bytes.Equal(resp[:4], []byte{
@@ -659,7 +659,7 @@ func ykAuthenticate(tx *scTx, key []byte, rand io.Reader) error {
 	if err != nil {
 		return fmt.Errorf("auth challenge: %w", err)
 	}
-	if n := len(resp); n < 12 {
+	if n := len(resp); n < 4+int(challengeLength) {
 		return fmt.Errorf("challenge response didn't return enough bytes: %d", n)
 	}
 	if !bytes.Equal(resp[:4], []byte{

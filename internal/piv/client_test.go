@@ -1516,3 +1516,64 @@ func testHasKey(t *testing.T, tg target) {
 		t.Errorf("HasKey of the empty slot %v = %v, %v, want false", piv.SlotAuthentication, has, err)
 	}
 }
+
+// cutBackend truncates the response data of the nth GENERAL AUTHENTICATE APDU
+// to size bytes and records whether truncation occurred in *cut.
+type cutBackend struct {
+	piv.Backend
+	nth, size int
+	seen      *int
+	cut       *bool
+}
+
+func (b cutBackend) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
+	c, err := b.Backend.Connect(reader, mode)
+	if err != nil {
+		return nil, err
+	}
+	return cutConn{c, b}, nil
+}
+
+type cutConn struct {
+	piv.Conn
+	b cutBackend
+}
+
+func (c cutConn) Transmit(cmd []byte) ([]byte, error) {
+	resp, err := c.Conn.Transmit(cmd)
+	if err != nil || len(cmd) < 2 || cmd[1] != 0x87 {
+		return resp, err
+	}
+	*c.b.seen++
+	if *c.b.seen == c.b.nth && len(resp)-2 > c.b.size {
+		*c.b.cut = true
+		resp = append(resp[:c.b.size:c.b.size], resp[len(resp)-2:]...)
+	}
+	return resp, nil
+}
+
+func TestShortAuthentication(t *testing.T) {
+	for _, fw := range fakeyk.Firmwares() {
+		for nth := 1; nth <= 2; nth++ {
+			for size := 0; size < 24; size++ {
+				card := fakeyk.NewTest(t, fw, 12345678)
+				var seen int
+				var cut bool
+				client := piv.Client{Backend: cutBackend{fakeyk.NewBackend(card), nth, size, &seen, &cut}}
+				readers, err := client.Cards()
+				if err != nil {
+					t.Fatal(err)
+				}
+				yk, err := client.Open(readers[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = yk.AuthenticateManagementKey(piv.DefaultManagementKey)
+				if cut && err == nil {
+					t.Errorf("firmware %v: authentication worked with answer %d cut to %d bytes", fw, nth, size)
+				}
+				yk.Close()
+			}
+		}
+	}
+}
