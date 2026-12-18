@@ -242,7 +242,8 @@ func testManagementKey(t *testing.T, tg target) {
 	}
 	yk := tg.open(t)
 
-	// All firmware versions accept a 24-byte key (AES-192 on >=5.4, 3DES otherwise).
+	// All firmware versions accept a 24-byte key (3DES, falling back to AES-192
+	// on firmware without 3DES).
 	key24 := random(24)
 	if err := yk.SetManagementKey(piv.DefaultManagementKey, key24); err != nil {
 		t.Fatal(err)
