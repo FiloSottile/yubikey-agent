@@ -1,15 +1,65 @@
 # yubikey-agent
 
-yubikey-agent is a seamless ssh-agent for YubiKeys.
+yubikey-agent is a seamless ssh-agent for YubiKeys, with flexible and opinionated post-quantum support.
 
 * **Easy to use.** A one-command setup, one environment variable, and it just runs in the background.
 * **Indestructible.** Tolerates unplugging, sleep, and suspend. Never needs restarting.
-* **Compatible.** Provides a public key that works with all services and servers.
-* **Secure.** The key is generated on the YubiKey and can't be extracted. Every session requires the PIN, every login requires a touch. Setup takes care of PUK and management key.
+* **Compatible.** Provides multiple public keys to work with all services and servers.
+* **Secure.** The best post-quantum security for each YubiKey and server combination. The key (or part of it) is generated on the YubiKey and can't be extracted. Every session requires the PIN, every login requires a touch. Setup takes care of PUK and management key. We choose key types for you based on security and compatibility.
 
 Written in pure Go, it's based on [github.com/go-piv/piv-go](https://github.com/go-piv/piv-go) and [golang.org/x/crypto/ssh](https://golang.org/x/crypto/ssh).
 
 ![](https://user-images.githubusercontent.com/1225294/81489747-63a03b00-9247-11ea-923a-b7434bcf7fd1.png)
+
+## Post-quantum keys and avoiding 256-bit elliptic curves
+
+Starting in `yubikey-agent` v0.2.0, `yubikey-agent -setup` generates a ladder of
+post-quantum and classical keys on the YubiKey, from most secure to most compatible.
+It helps you do your best following [the recent AI cryptanalysis advances][].
+
+[the recent AI cryptanalysis advances]: https://words.filippo.io/nsa-advisory/
+
+All you need to do is pick the first (and only the first!) one that works for
+the server or service you are configuring. The agent will automatically offer
+all of them when logging in.
+
+**Do not** add all keys to the same server or service.
+Similarly, don't use `ssh-copy-id` which does exactly that.
+
+> [!TIP]
+> You can and should run `yubikey-agent -setup` on previously-configured YubiKeys
+> to generate the new post-quantum and classical keys!
+>
+> Your old key will stay around, although you should replace it.
+> (See below for commands to test the new one before removing the old key.)
+
+If you have a YubiKey 6, `yubikey-agent` will generate:
+
+* an `ssh-mldsa44-ed25519` key with the ML-DSA-44 half in hardware (compatible with OpenSSH 10.6+)
+* an `ecdsa-sha2-nistp384` key in hardware (widely compatible, not post-quantum)
+
+If you have a YubiKey 5.7+, `yubikey-agent` will generate:
+
+* an `ssh-mldsa87-p384` key with the P-384 half in hardware (compatible with OpenSSH 10.7+)
+* an `ssh-mldsa44-ed25519` key with the Ed25519 half in hardware (compatible with OpenSSH 10.6+)
+* an `ecdsa-sha2-nistp384` key in hardware (widely compatible, not post-quantum)
+
+If you have an older YubiKey, `yubikey-agent` will generate:
+
+* an `ssh-mldsa87-p384` key with the P-384 half in hardware (compatible with OpenSSH 10.7+)
+* an `ecdsa-sha2-nistp384` key in hardware (widely compatible, not post-quantum)
+
+The half that's not generated in hardware is stored PIN-protected on the YubiKey
+so you won't lose it (but it can be extracted by an attacker that knows the PIN
+and has access to the YubiKey).
+
+This is the best we can do with each YubiKey model. Versions before 5.7 will be
+in a tight spot for a while because OpenSSH's initial choice of post-quantum
+hybrid did not include an elliptic curve widely available in hardware.
+
+> [!NOTE]
+> `yubikey-agent` doesn't generate P-256 or Ed25519 keys by default anymore.
+> If you need one, use `yubikey-agent -setup -include-weak-compatibility-key`.
 
 ## Installation
 
@@ -145,39 +195,3 @@ If the PUK is also entered incorrectly three times, the key is permanently irrec
 In practice, any PIV token with an RSA or ECDSA P-256 key and certificate in the Authentication slot should work, with any PIN and touch policy. Simply skip the setup step and use `ssh-add -L` to view the public key.
 
 `yubikey-agent -setup` generates a random Management Key and [stores it in PIN-protected metadata](https://pkg.go.dev/github.com/go-piv/piv-go/piv?tab=doc#YubiKey.SetMetadata).
-
-### Alternatives
-
-#### Native FIDO2
-
-Recent versions of OpenSSH [support using FIDO2 tokens directly](https://buttondown.email/cryptography-dispatches/archive/cryptography-dispatches-openssh-82-just-works/). Since those are their own key type, they require server-side support, which has only recently reached Debian and [GitHub](https://www.yubico.com/blog/github-now-supports-ssh-security-keys/).
-
-FIDO2 SSH keys by default don't require a PIN, and require a private key file, acting more like a second factor. `yubikey-agent` keys always require PINs and can be ported to a different machine simply by plugging in the YubiKey. (With recent enough tokens such as a YubiKey 5, a similar setup can be achieved by using the `verify-required` and `resident` options, after setting a FIDO2 PIN with YubiKey Manager: the private key file will still be required, but it can be regenerated from the YubiKey.)
-
-#### `gpg-agent`
-
-`gpg-agent` can act as an `ssh-agent`, and it can use keys stored on the PGP applet of a YubiKey.
-
-This requires a finicky setup process dealing with PGP keys and the `gpg` UX, and seems to lose track of the YubiKey and require restarting all the time. Frankly, I've also had enough of PGP and GnuPG.
-
-#### `ssh-agent` and PKCS#11
-
-`ssh-agent` can load PKCS#11 applets to interact with PIV tokens directly. There are two third-party PKCS#11 providers for YubiKeys (OpenSC and ykcs11) and one that ships with macOS (`man 8 ssh-keychain`).
-
-The UX of this solution is poor: it requires calling `ssh-add` to load the PKCS#11 module and to unlock it with the PIN (as the agent has no way of requesting input from the client during use, a limitation that `yubikey-agent` handles with `pinentry`), and needs manual reloading every time the YubiKey is unplugged or the machine goes to sleep.
-
-The ssh-agent that ships with macOS (which is pretty cool, as it starts on demand and is preconfigured in the environment) also has restrictions on where the `.so` modules can be loaded from. It can see through symlinks, so a Homebrew-installed `/usr/local/lib/libykcs11.dylib` won't work, while a hard copy at `/usr/local/lib/libykcs11.copy.dylib` will.
-
-`/usr/lib/ssh-keychain.dylib` works out of the box, but only with RSA keys. Key generation is undocumented.
-
-#### Secretive and SeKey
-
-[Secretive](https://github.com/maxgoedjen/secretive) and [SeKey](https://github.com/sekey/sekey) are similar projects that use the Secure Enclave to store the private key and Touch ID for authorization. The Secure Enclave has so far a worse security track record compared to YubiKeys.
-
-#### `pivy-agent`
-
-[`pivy-agent`](https://github.com/joyent/pivy#using-pivy-agent) is part of a suite of tools to work with PIV tokens. It's similar to `yubikey-agent`, and inspired its design.
-
-The main difference is that it requires unlocking via `ssh-add -X` rather than using a graphical pinentry, and it caches the PIN in memory rather than relying on the device PIN policy. It's also written in C.
-
-`yubikey-agent` also aims to provide an even smoother setup process.
