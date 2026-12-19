@@ -119,6 +119,9 @@ func testSetupOlderVersion(t *testing.T, e *env) {
 	if last := printed[len(printed)-1]; !bytes.Equal(last.Marshal(), key.Marshal()) {
 		t.Error("the last key that setup printed is not the key of the first setup")
 	}
+	if first := e.keys()[0]; !bytes.Equal(first.Blob, key.Marshal()) {
+		t.Error("the first key of the agent is not the key of the first setup")
+	}
 	if listed := e.keys(); !sameKeys(listed, printed) {
 		t.Errorf("the agent lists %v, want %v", listed, printed)
 	}
@@ -969,6 +972,9 @@ func testSetupOtherKey(t *testing.T, e *env) {
 	if last := keys[len(keys)-1]; !bytes.Equal(last.Marshal(), other.Marshal()) {
 		t.Error("the key of the other tool is not the last one")
 	}
+	if first := e.keys()[0]; !bytes.Equal(first.Blob, other.Marshal()) {
+		t.Error("the first key of the agent is not the key of the other tool")
+	}
 	if listed := e.keys(); !sameKeys(listed, keys) {
 		t.Errorf("the agent lists %v, want %v", listed, keys)
 	}
@@ -1403,8 +1409,7 @@ func testMakeKey(t *testing.T, e *env) {
 	if len(keys) != len(made) {
 		t.Fatalf("the agent lists %d keys, want the %d that makeKey returned", len(keys), len(made))
 	}
-	// The agent sorts keys strongest first.
-	slices.Reverse(made)
+	// The agent lists the most compatible keys first.
 	for i, key := range made {
 		if !bytes.Equal(keys[i].Blob, key.Marshal()) {
 			t.Errorf("key %d of the agent is a %s key, want the %s key that makeKey returned", i, keys[i].Format, key.Type())

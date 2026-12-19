@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"crypto"
 	"crypto/ed25519"
 	"crypto/mldsa"
@@ -362,8 +363,13 @@ func runSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte,
 	return false, nil
 }
 
-// printKeys writes keys to out in agent order (strongest first).
+// printKeys writes keys to out strongest first (the order to try on a server),
+// opposite to the agent's listing order (see [cardKeys]).
 func printKeys(out io.Writer, keys []*cardKey) {
+	keys = slices.Clone(keys)
+	slices.SortStableFunc(keys, func(a, b *cardKey) int {
+		return cmp.Compare(keyRank(a), keyRank(b))
+	})
 	fmt.Fprintln(out, "🔑 Here are your SSH public keys, strongest first.")
 	fmt.Fprintln(out, "")
 	fmt.Fprintln(out, "🥲 We have to give you more than one, because many servers")
