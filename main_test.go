@@ -687,15 +687,15 @@ func testHybridBroken(t *testing.T, e *env) {
 	for i, kind := range e.hybrids() {
 		base := 0x82 + 3*uint32(i)
 		yk := e.open()
-		pin, mk := e.approve(yk)
-		if err := yk.VerifyPIN(pin); err != nil {
+		e.testCredentials(yk)
+		if err := yk.VerifyPIN(testPIN); err != nil {
 			t.Fatal(err)
 		}
 		// Slot base has a hybrid certificate with no stored key; slot
 		// base+1 has a stored key that doesn't match its certificate.
 		for n := range uint32(2) {
 			s := e.retired(base + n)
-			pub, err := yk.GenerateKey(mk, s, piv.Key{
+			pub, err := yk.GenerateKey(testKey, s, piv.Key{
 				Algorithm:   kind.alg,
 				PINPolicy:   piv.PINPolicyOnce,
 				TouchPolicy: keyTouchPolicy,
@@ -712,7 +712,7 @@ func testHybridBroken(t *testing.T, e *env) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := pivhybrid.SetStoredKey(yk, mk, s, pub, piv.PINPolicyOnce, stored); err != nil {
+				if err := pivhybrid.SetStoredKey(yk, testKey, s, pub, piv.PINPolicyOnce, stored); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -724,7 +724,7 @@ func testHybridBroken(t *testing.T, e *env) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := yk.SetCertificate(mk, s, cert); err != nil {
+			if err := yk.SetCertificate(testKey, s, cert); err != nil {
 				t.Fatal(err)
 			}
 			broken[fmt.Sprintf("Slot %02x", base+n)] = true
@@ -763,9 +763,9 @@ func testOtherSlots(t *testing.T, e *env) {
 	key := e.addKey(0x83, kindP384, piv.PINPolicyOnce)
 
 	yk := e.open()
-	_, mk := e.approve(yk)
+	e.testCredentials(yk)
 	s82, _ := piv.RetiredKeyManagementSlot(0x82)
-	pub, err := yk.GenerateKey(mk, s82, piv.Key{
+	pub, err := yk.GenerateKey(testKey, s82, piv.Key{
 		Algorithm:   piv.AlgorithmEC256,
 		PINPolicy:   piv.PINPolicyOnce,
 		TouchPolicy: keyTouchPolicy,
@@ -777,12 +777,12 @@ func testOtherSlots(t *testing.T, e *env) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := yk.SetCertificate(mk, s82, cert); err != nil {
+	if err := yk.SetCertificate(testKey, s82, cert); err != nil {
 		t.Fatal(err)
 	}
 	// Also verify non-certificate data in a retired slot is ignored.
 	s84, _ := piv.RetiredKeyManagementSlot(0x84)
-	if err := yk.SetObject(mk, s84.Object, []byte("not a certificate")); err != nil {
+	if err := yk.SetObject(testKey, s84.Object, []byte("not a certificate")); err != nil {
 		t.Fatal(err)
 	}
 	yk.Close()

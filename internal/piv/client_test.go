@@ -204,32 +204,29 @@ func (tg target) fips57() bool         { return tg.fips && tg.atLeast(5, 7) }
 func (tg target) commandsAgePIN() bool { return !tg.atLeast(5, 7) }
 func (tg target) pinPolicyNever() bool { return !tg.fips57() }
 
-func (tg target) defaultPolicy() piv.PINPolicy {
-	if tg.pinPolicyNever() {
-		return piv.PINPolicyNever
-	}
-	return piv.PINPolicyOnce
-}
+// testPIN and testKey are the credentials configured by setCredentials.
+const testPIN = "testtest"
 
-// approve changes all three factory credentials on firmware that requires
-// FIPS approval for key generation and PIN-protected object reads.
-func (tg target) approve(t *testing.T, yk *piv.YubiKey) (pin string, mk []byte) {
+var testKey = bytes.Repeat([]byte{0x42}, 24)
+
+// setCredentials replaces the factory PIN, PUK, and management key with
+// testPIN and testKey.
+//
+// Firmware 5.7 FIPS refuses to generate keys or read PIN-protected objects
+// while any credential is still at its factory default (tested by
+// testManagementKey and testObjects), so tests that do not specifically
+// exercise factory credentials call this on all firmware.
+func setCredentials(t *testing.T, yk *piv.YubiKey) {
 	t.Helper()
-	if !tg.fips57() {
-		return piv.DefaultPIN, piv.DefaultManagementKey
-	}
-	pin = "testtest"
-	mk = bytes.Repeat([]byte{0x42}, 24)
-	if err := yk.SetPIN(piv.DefaultPIN, pin); err != nil {
+	if err := yk.SetPIN(piv.DefaultPIN, testPIN); err != nil {
 		t.Fatal(err)
 	}
-	if err := yk.SetPUK(piv.DefaultPUK, "testtest"); err != nil {
+	if err := yk.SetPUK(piv.DefaultPUK, testPIN); err != nil {
 		t.Fatal(err)
 	}
-	if err := yk.SetManagementKey(piv.DefaultManagementKey, mk); err != nil {
+	if err := yk.SetManagementKey(piv.DefaultManagementKey, testKey); err != nil {
 		t.Fatal(err)
 	}
-	return pin, mk
 }
 
 // verified reports whether the PIN is currently verified on yk.
@@ -246,9 +243,11 @@ func verified(t *testing.T, yk *piv.YubiKey) bool {
 	return false
 }
 
-var neverKey = piv.Key{
+// onceKey is a default key template for tests that only need a key in a slot
+// (PINPolicyOnce works on all firmware, unlike PINPolicyNever on 5.7 FIPS).
+var onceKey = piv.Key{
 	Algorithm:   piv.AlgorithmEC256,
-	PINPolicy:   piv.PINPolicyNever,
+	PINPolicy:   piv.PINPolicyOnce,
 	TouchPolicy: piv.TouchPolicyNever,
 }
 
@@ -279,7 +278,6 @@ func testManagementKey(t *testing.T, tg target) {
 	}
 	yk := tg.open(t)
 
-	key := piv.Key{Algorithm: piv.AlgorithmEC256, PINPolicy: tg.defaultPolicy(), TouchPolicy: piv.TouchPolicyNever}
 	// All firmware versions accept a 24-byte key (3DES, falling back to AES-192
 	// on firmware without 3DES).
 	key24 := random(24)
@@ -290,7 +288,7 @@ func testManagementKey(t *testing.T, tg target) {
 		t.Error("the default management key still works")
 	}
 	if tg.fips57() {
-		if _, err := yk.GenerateKey(key24, piv.SlotAuthentication, key); !errors.Is(err, piv.ErrConditionsNotSatisfied) {
+		if _, err := yk.GenerateKey(key24, piv.SlotAuthentication, onceKey); !errors.Is(err, piv.ErrConditionsNotSatisfied) {
 			t.Errorf("GenerateKey with the default PIN and PUK: %v, want ErrConditionsNotSatisfied", err)
 		}
 		if err := yk.SetPIN(piv.DefaultPIN, "testtest"); err != nil {
@@ -300,7 +298,7 @@ func testManagementKey(t *testing.T, tg target) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := yk.GenerateKey(key24, piv.SlotAuthentication, key); err != nil {
+	if _, err := yk.GenerateKey(key24, piv.SlotAuthentication, onceKey); err != nil {
 		t.Errorf("GenerateKey with the new management key: %v", err)
 	}
 	if err := yk.SetManagementKey(key24, piv.DefaultManagementKey); err != nil {
@@ -314,7 +312,7 @@ func testManagementKey(t *testing.T, tg target) {
 		if err == nil {
 			t.Error("a YubiKey without AES management keys took a key of 16 bytes")
 		}
-		if _, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, key); err != nil {
+		if _, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, onceKey); err != nil {
 			t.Errorf("GenerateKey with the default management key, after a key was refused: %v", err)
 		}
 		return
@@ -325,7 +323,7 @@ func testManagementKey(t *testing.T, tg target) {
 	if err := yk.SetManagementKey(key16, key32); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := yk.GenerateKey(key32, piv.SlotAuthentication, key); err != nil {
+	if _, err := yk.GenerateKey(key32, piv.SlotAuthentication, onceKey); err != nil {
 		t.Errorf("GenerateKey with a management key of 32 bytes: %v", err)
 	}
 	if err := yk.SetManagementKey(key32, piv.DefaultManagementKey); err != nil {
@@ -336,7 +334,7 @@ func testManagementKey(t *testing.T, tg target) {
 // testPINPolicy verifies PINPolicy and the VerifyPIN requirements of each policy.
 func testPINPolicy(t *testing.T, tg target) {
 	yk := tg.open(t)
-	pin, mk := tg.approve(t, yk)
+	setCredentials(t, yk)
 	for _, tt := range []struct {
 		slot   piv.Slot
 		policy piv.PINPolicy
@@ -346,12 +344,13 @@ func testPINPolicy(t *testing.T, tg target) {
 		{piv.SlotSignature, piv.PINPolicyAlways},
 	} {
 		if tt.policy == piv.PINPolicyNever && !tg.pinPolicyNever() {
-			if _, err := yk.GenerateKey(mk, tt.slot, neverKey); !errors.Is(err, errors.ErrUnsupported) {
+			key := piv.Key{Algorithm: piv.AlgorithmEC256, PINPolicy: tt.policy, TouchPolicy: piv.TouchPolicyNever}
+			if _, err := yk.GenerateKey(testKey, tt.slot, key); !errors.Is(err, errors.ErrUnsupported) {
 				t.Errorf("slot %x: GenerateKey with PINPolicyNever: %v, want ErrUnsupported", tt.slot.Key, err)
 			}
 			continue
 		}
-		sign := signer(t, yk, mk, tt.slot, tt.policy, piv.TouchPolicyNever)
+		sign := signer(t, yk, tt.slot, tt.policy, piv.TouchPolicyNever)
 		if got, err := yk.PINPolicy(tt.slot); err != nil || got != tt.policy {
 			t.Errorf("slot %x: PINPolicy() = %v, %v, want %v", tt.slot.Key, got, err, tt.policy)
 		}
@@ -359,7 +358,7 @@ func testPINPolicy(t *testing.T, tg target) {
 			if err := sign(); !errors.Is(err, piv.ErrSecurityStatus) {
 				t.Errorf("slot %x: signature without the PIN: %v, want ErrSecurityStatus", tt.slot.Key, err)
 			}
-			if err := yk.VerifyPIN(pin); err != nil {
+			if err := yk.VerifyPIN(testPIN); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -370,7 +369,7 @@ func testPINPolicy(t *testing.T, tg target) {
 			if err := sign(); !errors.Is(err, piv.ErrSecurityStatus) {
 				t.Errorf("slot %x: second signature after one PIN: %v, want ErrSecurityStatus", tt.slot.Key, err)
 			}
-			if err := yk.VerifyPIN(pin); err != nil {
+			if err := yk.VerifyPIN(testPIN); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -419,11 +418,7 @@ func testSetup(t *testing.T, tg target) {
 	if err := yk.SetPUK(piv.DefaultPUK, "testtest"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, piv.Key{
-		Algorithm:   piv.AlgorithmEC256,
-		PINPolicy:   tg.defaultPolicy(),
-		TouchPolicy: piv.TouchPolicyNever,
-	}); !errors.Is(err, piv.ErrSecurityStatus) {
+	if _, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, onceKey); !errors.Is(err, piv.ErrSecurityStatus) {
 		t.Errorf("GenerateKey with the old management key: %v, want ErrSecurityStatus", err)
 	}
 	pub, err := yk.GenerateKey(key, piv.SlotAuthentication, piv.Key{
@@ -486,12 +481,11 @@ func testSetup(t *testing.T, tg target) {
 
 func testAlgorithms(t *testing.T, tg target) {
 	yk := tg.open(t)
-	pin, mk := tg.approve(t, yk)
-	policy := tg.defaultPolicy()
+	setCredentials(t, yk)
 
-	pub, err := yk.GenerateKey(mk, piv.SlotSignature, piv.Key{
+	pub, err := yk.GenerateKey(testKey, piv.SlotSignature, piv.Key{
 		Algorithm:   piv.AlgorithmEC384,
-		PINPolicy:   policy,
+		PINPolicy:   piv.PINPolicyOnce,
 		TouchPolicy: piv.TouchPolicyNever,
 	})
 	if err != nil {
@@ -501,10 +495,8 @@ func testAlgorithms(t *testing.T, tg target) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if policy != piv.PINPolicyNever {
-		if err := yk.VerifyPIN(pin); err != nil {
-			t.Fatal(err)
-		}
+	if err := yk.VerifyPIN(testPIN); err != nil {
+		t.Fatal(err)
 	}
 	digest := sha512.Sum384([]byte("hello"))
 	sig, err := priv.(crypto.Signer).Sign(rand.Reader, digest[:], crypto.SHA384)
@@ -517,9 +509,9 @@ func testAlgorithms(t *testing.T, tg target) {
 
 	// Ed25519 was added in firmware 5.7.
 	slot, _ := piv.RetiredKeyManagementSlot(0x82)
-	pub, err = yk.GenerateKey(mk, slot, piv.Key{
+	pub, err = yk.GenerateKey(testKey, slot, piv.Key{
 		Algorithm:   piv.AlgorithmEd25519,
-		PINPolicy:   policy,
+		PINPolicy:   piv.PINPolicyOnce,
 		TouchPolicy: piv.TouchPolicyNever,
 	})
 	if !tg.atLeast(5, 7) {
@@ -535,10 +527,8 @@ func testAlgorithms(t *testing.T, tg target) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if policy != piv.PINPolicyNever {
-		if err := yk.VerifyPIN(pin); err != nil {
-			t.Fatal(err)
-		}
+	if err := yk.VerifyPIN(testPIN); err != nil {
+		t.Fatal(err)
 	}
 	sig, err = priv.(crypto.Signer).Sign(rand.Reader, []byte("hello"), crypto.Hash(0))
 	if err != nil {
@@ -552,18 +542,12 @@ func testAlgorithms(t *testing.T, tg target) {
 func testReset(t *testing.T, tg target) {
 	yk := tg.open(t)
 
-	mk, key := piv.DefaultManagementKey, neverKey
-	if tg.fips57() {
-		_, mk = tg.approve(t, yk)
-		key.PINPolicy = piv.PINPolicyOnce
-	} else if err := yk.SetPIN(piv.DefaultPIN, "testtest"); err != nil {
-		t.Fatal(err)
-	}
-	pub, err := yk.GenerateKey(mk, piv.SlotAuthentication, key)
+	setCredentials(t, yk)
+	pub, err := yk.GenerateKey(testKey, piv.SlotAuthentication, onceKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := yk.SetCertificate(mk, piv.SlotAuthentication, certificate(t, pub)); err != nil {
+	if err := yk.SetCertificate(testKey, piv.SlotAuthentication, certificate(t, pub)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -620,10 +604,10 @@ func testKeepsPIN(t *testing.T, tg target) {
 	keeps := tg.atLeast(5, 0)
 	prerelease := tg.prerelease(t)
 	yk := tg.open(t)
-	pin, mk := tg.approve(t, yk)
+	setCredentials(t, yk)
 	verify := func(yk *piv.YubiKey) {
 		t.Helper()
-		if err := yk.VerifyPIN(pin); err != nil {
+		if err := yk.VerifyPIN(testPIN); err != nil {
 			t.Fatal(err)
 		}
 		if !verified(t, yk) {
@@ -633,11 +617,7 @@ func testKeepsPIN(t *testing.T, tg target) {
 
 	// Management-key operations and PrivateKey lookup should preserve PIN state.
 	verify(yk)
-	pub, err := yk.GenerateKey(mk, piv.SlotAuthentication, piv.Key{
-		Algorithm:   piv.AlgorithmEC256,
-		PINPolicy:   tg.defaultPolicy(),
-		TouchPolicy: piv.TouchPolicyNever,
-	})
+	pub, err := yk.GenerateKey(testKey, piv.SlotAuthentication, onceKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -715,9 +695,9 @@ func testPing(t *testing.T, tg target) {
 
 // signer generates a P-256 key in slot and returns a helper that signs a fixed
 // digest without prompting for or sending a PIN.
-func signer(t *testing.T, yk *piv.YubiKey, mk []byte, slot piv.Slot, pin piv.PINPolicy, touch piv.TouchPolicy) func() error {
+func signer(t *testing.T, yk *piv.YubiKey, slot piv.Slot, pin piv.PINPolicy, touch piv.TouchPolicy) func() error {
 	t.Helper()
-	pub, err := yk.GenerateKey(mk, slot, piv.Key{
+	pub, err := yk.GenerateKey(testKey, slot, piv.Key{
 		Algorithm:   piv.AlgorithmEC256,
 		PINPolicy:   pin,
 		TouchPolicy: touch,
@@ -752,18 +732,18 @@ func signer(t *testing.T, yk *piv.YubiKey, mk []byte, slot piv.Slot, pin piv.PIN
 func testPINAlways(t *testing.T, tg target) {
 	lenient := !tg.commandsAgePIN()
 	yk := tg.open(t)
-	pin, mk := tg.approve(t, yk)
-	always := signer(t, yk, mk, piv.SlotSignature, piv.PINPolicyAlways, piv.TouchPolicyNever)
-	once := signer(t, yk, mk, piv.SlotKeyManagement, piv.PINPolicyOnce, piv.TouchPolicyNever)
+	setCredentials(t, yk)
+	always := signer(t, yk, piv.SlotSignature, piv.PINPolicyAlways, piv.TouchPolicyNever)
+	once := signer(t, yk, piv.SlotKeyManagement, piv.PINPolicyOnce, piv.TouchPolicyNever)
 	verify := func() {
 		t.Helper()
-		if err := yk.VerifyPIN(pin); err != nil {
+		if err := yk.VerifyPIN(testPIN); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	const iris = 0x5fc121
-	if err := yk.SetObject(mk, iris, []byte("only with the PIN")); err != nil {
+	if err := yk.SetObject(testKey, iris, []byte("only with the PIN")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -802,7 +782,7 @@ func testPINAlways(t *testing.T, tg target) {
 		return nil
 	}, lenient)
 	if tg.pinPolicyNever() {
-		never := signer(t, yk, mk, piv.SlotCardAuthentication, piv.PINPolicyNever, piv.TouchPolicyNever)
+		never := signer(t, yk, piv.SlotCardAuthentication, piv.PINPolicyNever, piv.TouchPolicyNever)
 		check("a signature with PIN policy never", never, lenient)
 	}
 	check("a signature with PIN policy once", once, false)
@@ -812,9 +792,9 @@ func testPINAlways(t *testing.T, tg target) {
 // hardware's touch timeout) without clearing PIN verification.
 func testUntouched(t *testing.T, tg target) {
 	yk := tg.open(t)
-	pin, mk := tg.approve(t, yk)
-	touched := signer(t, yk, mk, piv.SlotAuthentication, piv.PINPolicyOnce, piv.TouchPolicyAlways)
-	plain := signer(t, yk, mk, piv.SlotKeyManagement, piv.PINPolicyOnce, piv.TouchPolicyNever)
+	setCredentials(t, yk)
+	touched := signer(t, yk, piv.SlotAuthentication, piv.PINPolicyOnce, piv.TouchPolicyAlways)
+	plain := signer(t, yk, piv.SlotKeyManagement, piv.PINPolicyOnce, piv.TouchPolicyNever)
 
 	// On fake cards, also verify that touch is requested before the PIN check.
 	if tg.touches != nil {
@@ -829,7 +809,7 @@ func testUntouched(t *testing.T, tg target) {
 	if tg.setTouch != nil {
 		tg.setTouch(false)
 	}
-	if err := yk.VerifyPIN(pin); err != nil {
+	if err := yk.VerifyPIN(testPIN); err != nil {
 		t.Fatal(err)
 	}
 	if err := touched(); err == nil {
@@ -1052,10 +1032,10 @@ func testTouchCached(t *testing.T, tg target) {
 		t.Skip("nobody touches a physical test key")
 	}
 	yk := tg.open(t)
-	pin, mk := tg.approve(t, yk)
-	cached := signer(t, yk, mk, piv.SlotAuthentication, piv.PINPolicyOnce, piv.TouchPolicyCached)
-	always := signer(t, yk, mk, piv.SlotKeyManagement, piv.PINPolicyOnce, piv.TouchPolicyAlways)
-	if err := yk.VerifyPIN(pin); err != nil {
+	setCredentials(t, yk)
+	cached := signer(t, yk, piv.SlotAuthentication, piv.PINPolicyOnce, piv.TouchPolicyCached)
+	always := signer(t, yk, piv.SlotKeyManagement, piv.PINPolicyOnce, piv.TouchPolicyAlways)
+	if err := yk.VerifyPIN(testPIN); err != nil {
 		t.Fatal(err)
 	}
 	touches := 0
@@ -1206,8 +1186,8 @@ func testPINStatus(t *testing.T, tg target) {
 	if serial, err := yk.Serial(); err != nil || serial != tg.serial {
 		t.Fatalf("Serial() = %d, %v, want %d", serial, err, tg.serial)
 	}
-	pin, mk := tg.approve(t, yk)
-	sign := signer(t, yk, mk, piv.SlotAuthentication, piv.PINPolicyOnce, piv.TouchPolicyNever)
+	setCredentials(t, yk)
+	sign := signer(t, yk, piv.SlotAuthentication, piv.PINPolicyOnce, piv.TouchPolicyNever)
 	want := func(what string, want piv.PINStatus) {
 		t.Helper()
 		if got, err := yk.PINStatus(); err != nil || got != want {
@@ -1223,7 +1203,7 @@ func testPINStatus(t *testing.T, tg target) {
 		t.Fatal("VerifyPIN worked with a wrong PIN")
 	}
 	want("after a wrong PIN", piv.PINStatus{Retries: 2})
-	if err := yk.VerifyPIN(pin); err != nil {
+	if err := yk.VerifyPIN(testPIN); err != nil {
 		t.Fatal(err)
 	}
 	want("after the PIN", piv.PINStatus{Verified: true})
@@ -1276,17 +1256,13 @@ func testBlockedPIN(t *testing.T, tg target) {
 		t.Errorf("PINStatus() of a blocked PIN = %+v, %v", st, err)
 	}
 
-	pin := "112233"
-	if tg.fips57() {
-		pin = "testtest"
-	}
-	if err := yk.Unblock(piv.DefaultPUK, pin); err != nil {
+	if err := yk.Unblock(piv.DefaultPUK, testPIN); err != nil {
 		t.Fatal(err)
 	}
 	if st, err := yk.PINStatus(); err != nil || st != (piv.PINStatus{Retries: 3}) {
 		t.Errorf("after Unblock, PINStatus() = %+v, %v, want 3 tries left", st, err)
 	}
-	if err := yk.VerifyPIN(pin); err != nil {
+	if err := yk.VerifyPIN(testPIN); err != nil {
 		t.Errorf("VerifyPIN with the PIN set by Unblock: %v", err)
 	}
 }
@@ -1304,7 +1280,8 @@ func testManagementKeyStored(t *testing.T, tg target) {
 	if err := yk.SetManagementKeyStored(make([]byte, 24)); err == nil {
 		t.Error("SetManagementKeyStored worked with a wrong management key")
 	}
-	key := piv.DefaultManagementKey
+	setCredentials(t, yk)
+	key := testKey
 	if err := yk.SetManagementKeyStored(key); err != nil {
 		t.Fatal(err)
 	}
@@ -1326,17 +1303,7 @@ func testManagementKeyStored(t *testing.T, tg target) {
 	if resp, err := c.Transmit(getObject); err != nil || !bytes.Equal(resp, want) {
 		t.Errorf("the YubiKey Manager data object is %x, %v, want %x", resp, err, want)
 	}
-	pin := piv.DefaultPIN
-	if tg.fips57() {
-		if _, err := yk.Metadata(pin); !errors.Is(err, piv.ErrConditionsNotSatisfied) {
-			t.Errorf("Metadata with factory credentials: %v, want ErrConditionsNotSatisfied", err)
-		}
-		pin, key = tg.approve(t, yk)
-		if err := yk.SetMetadata(key, &piv.Metadata{ManagementKey: &key}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	m, err := yk.Metadata(pin)
+	m, err := yk.Metadata(testPIN)
 	if err != nil || m.ManagementKey == nil || !bytes.Equal(*m.ManagementKey, key) {
 		t.Errorf("Metadata() = %+v, %v, want the management key", m, err)
 	}
@@ -1485,8 +1452,8 @@ func testObjects(t *testing.T, tg target) {
 		if got, err := yk.Object(iris); !errors.Is(err, piv.ErrConditionsNotSatisfied) {
 			t.Errorf("with the default PIN, Object(%06x) = %x, %v, want ErrConditionsNotSatisfied", iris, got, err)
 		}
-		pin, _ := tg.approve(t, yk)
-		if err := yk.VerifyPIN(pin); err != nil {
+		setCredentials(t, yk)
+		if err := yk.VerifyPIN(testPIN); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1497,10 +1464,10 @@ func testObjects(t *testing.T, tg target) {
 
 func testDeleteObject(t *testing.T, tg target) {
 	yk := tg.open(t)
-	pin, mk := tg.approve(t, yk)
+	setCredentials(t, yk)
 	const plain, iris = 0x5fa1ff, 0x5fc121
 	for _, id := range []uint32{plain, iris} {
-		if err := yk.SetObject(mk, id, []byte("hello")); err != nil {
+		if err := yk.SetObject(testKey, id, []byte("hello")); err != nil {
 			t.Fatalf("SetObject(%06x): %v", id, err)
 		}
 	}
@@ -1510,17 +1477,17 @@ func testDeleteObject(t *testing.T, tg target) {
 	if got, err := yk.Object(plain); err != nil || string(got) != "hello" {
 		t.Errorf("after a failed DeleteObject, Object(%06x) = %q, %v", plain, got, err)
 	}
-	if err := yk.VerifyPIN(pin); err != nil {
+	if err := yk.VerifyPIN(testPIN); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []uint32{plain, iris} {
-		if err := yk.DeleteObject(mk, id); err != nil {
+		if err := yk.DeleteObject(testKey, id); err != nil {
 			t.Fatalf("DeleteObject(%06x): %v", id, err)
 		}
 		if got, err := yk.Object(id); !errors.Is(err, piv.ErrNotFound) {
 			t.Errorf("after DeleteObject, Object(%06x) = %q, %v, want ErrNotFound", id, got, err)
 		}
-		if err := yk.SetObject(mk, id, []byte("again")); err != nil {
+		if err := yk.SetObject(testKey, id, []byte("again")); err != nil {
 			t.Fatalf("SetObject(%06x) after DeleteObject: %v", id, err)
 		}
 		if got, err := yk.Object(id); err != nil || string(got) != "again" {
@@ -1669,7 +1636,7 @@ func testMLDSA(t *testing.T, tg target) {
 // for algorithms unavailable on the firmware and leaves the slot empty.
 func testUnsupportedAlgorithm(t *testing.T, tg target) {
 	yk := tg.open(t)
-	_, mk := tg.approve(t, yk)
+	setCredentials(t, yk)
 	slot, _ := piv.RetiredKeyManagementSlot(0x82)
 	for _, tt := range []struct {
 		alg          piv.Algorithm
@@ -1682,7 +1649,7 @@ func testUnsupportedAlgorithm(t *testing.T, tg target) {
 		if tg.atLeast(tt.major, tt.minor) {
 			continue
 		}
-		_, err := yk.GenerateKey(mk, slot, piv.Key{
+		_, err := yk.GenerateKey(testKey, slot, piv.Key{
 			Algorithm:   tt.alg,
 			PINPolicy:   piv.PINPolicyOnce,
 			TouchPolicy: piv.TouchPolicyAlways,
@@ -1696,7 +1663,7 @@ func testUnsupportedAlgorithm(t *testing.T, tg target) {
 			}
 		}
 	}
-	if _, err := yk.GenerateKey(mk, slot, piv.Key{
+	if _, err := yk.GenerateKey(testKey, slot, piv.Key{
 		Algorithm:   piv.AlgorithmEC384,
 		PINPolicy:   piv.PINPolicyOnce,
 		TouchPolicy: piv.TouchPolicyAlways,
@@ -1707,14 +1674,14 @@ func testUnsupportedAlgorithm(t *testing.T, tg target) {
 
 func testHasKey(t *testing.T, tg target) {
 	yk := tg.open(t)
-	_, mk := tg.approve(t, yk)
+	setCredentials(t, yk)
 	slot, _ := piv.RetiredKeyManagementSlot(0x82)
 	for _, s := range []piv.Slot{slot, piv.SlotAuthentication} {
 		if has, certain, err := yk.HasKey(s); err != nil || has || certain != tg.atLeast(5, 3) {
 			t.Errorf("HasKey of the empty slot %v = %v, %v, %v, want false, %v", s, has, certain, err, tg.atLeast(5, 3))
 		}
 	}
-	if _, err := yk.GenerateKey(mk, slot, piv.Key{
+	if _, err := yk.GenerateKey(testKey, slot, piv.Key{
 		Algorithm:   piv.AlgorithmEC384,
 		PINPolicy:   piv.PINPolicyOnce,
 		TouchPolicy: piv.TouchPolicyAlways,

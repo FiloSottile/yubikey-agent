@@ -1399,11 +1399,8 @@ func TestMakeKey(t *testing.T) { eachFirmware(t, testMakeKey) }
 
 func testMakeKey(t *testing.T, e *env) {
 	yk := e.open()
-	pin, mk := e.approve(yk)
-	e.mu.Lock()
-	e.pin = pin
-	e.mu.Unlock()
-	if err := yk.VerifyPIN(pin); err != nil {
+	e.testCredentials(yk)
+	if err := yk.VerifyPIN(testPIN); err != nil {
 		t.Fatal(err)
 	}
 	// Provision weakest first across consecutive retired slots.
@@ -1413,7 +1410,7 @@ func testMakeKey(t *testing.T, e *env) {
 		ssh.KeyAlgoMLDSA44Ed25519, ssh.KeyAlgoMLDSA87P384,
 	} {
 		slot, _ := piv.RetiredKeyManagementSlot(0x82 + uint32(i))
-		key, err := makeKey(yk, mk, slot, keyType)
+		key, err := makeKey(yk, testKey, slot, keyType)
 		if needs := strings.Contains(keyType, "ed25519"); needs && !e.ed25519() {
 			if err == nil {
 				t.Errorf("makeKey(%s) worked on a YubiKey without Ed25519", keyType)

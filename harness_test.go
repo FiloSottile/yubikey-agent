@@ -68,8 +68,7 @@ type env struct {
 
 	mu      sync.Mutex
 	logs    bytes.Buffer
-	pin     string   // PIN configured during setup or provisioning
-	mk      []byte   // management key set by approve
+	pin     string   // PIN configured during setup or by testCredentials
 	answers []string // queued responses for upcoming PIN prompts
 	saved   string   // keyring-saved PIN returned silently unless wrong is true
 
@@ -167,6 +166,10 @@ func (b connBackend) Connect(reader string, mode piv.ShareMode) (piv.Conn, error
 
 // generateX25519 returns the raw response to GENERATE for an X25519 key
 // (internal/piv does not support X25519). Requires a closed agent.
+//
+// It keeps factory credentials on non-FIPS firmware so TestSetupUnknownKey can
+// run a fresh setup afterward. On firmware 5.7 FIPS it changes credentials
+// first, otherwise GENERATE returns 6985 before checking the algorithm.
 func (e *env) generateX25519(slot piv.Slot) []byte {
 	e.t.Helper()
 	var conn piv.Conn
@@ -176,7 +179,11 @@ func (e *env) generateX25519(slot piv.Slot) []byte {
 		e.t.Fatal(err)
 	}
 	defer yk.Close()
-	_, mk := e.approve(yk)
+	mk := piv.DefaultManagementKey
+	if e.fips57() {
+		e.testCredentials(yk)
+		mk = testKey
+	}
 	if err := yk.AuthenticateManagementKey(mk); err != nil {
 		e.t.Fatal(err)
 	}
@@ -409,45 +416,45 @@ func (e *env) duringPrompt(f func()) {
 	e.onPrompt = f
 }
 
-// approve returns the credentials for provisioning keys outside setup. On
-// FIPS 5.7, all three credentials must be changed before generating a key.
-// Reuse those credentials when provisioning more slots on the same card.
-func (e *env) approve(yk *piv.YubiKey) (pin string, mk []byte) {
+// testPIN and testKey are the credentials configured by testCredentials.
+const testPIN = "testtest"
+
+var testKey = bytes.Repeat([]byte{0x42}, 24)
+
+// testCredentials replaces the factory PIN, PUK, and management key with
+// testPIN and testKey, and records testPIN for subsequent PIN prompts. It is a
+// no-op if the card already uses testKey.
+//
+// Firmware 5.7 FIPS refuses to generate keys with factory credentials, so
+// tests that provision keys directly call this unconditionally on all
+// firmware.
+func (e *env) testCredentials(yk *piv.YubiKey) {
 	e.t.Helper()
-	if !e.fips57() {
-		return piv.DefaultPIN, piv.DefaultManagementKey
+	if yk.AuthenticateManagementKey(testKey) == nil {
+		return
 	}
-	e.mu.Lock()
-	pin, mk = e.pin, e.mk
-	e.mu.Unlock()
-	if mk != nil {
-		return pin, mk
-	}
-	pin = "testtest"
-	mk = bytes.Repeat([]byte{0x42}, 24)
-	if err := yk.SetPIN(piv.DefaultPIN, pin); err != nil {
+	if err := yk.SetPIN(piv.DefaultPIN, testPIN); err != nil {
 		e.t.Fatal(err)
 	}
-	if err := yk.SetPUK(piv.DefaultPUK, pin); err != nil {
+	if err := yk.SetPUK(piv.DefaultPUK, testPIN); err != nil {
 		e.t.Fatal(err)
 	}
-	if err := yk.SetManagementKey(piv.DefaultManagementKey, mk); err != nil {
+	if err := yk.SetManagementKey(piv.DefaultManagementKey, testKey); err != nil {
 		e.t.Fatal(err)
 	}
 	e.mu.Lock()
-	e.pin, e.mk = pin, mk
-	e.mu.Unlock()
-	return pin, mk
+	defer e.mu.Unlock()
+	e.pin = testPIN
 }
 
-// provision generates a P-256 key in slot 9a with the given policies and a
-// certificate, saving the PIN as the prompt response. Requires a closed agent.
+// provision sets test credentials and generates a P-256 key and certificate in
+// slot 9a with the given policies. Requires a closed agent.
 func (e *env) provision(pin piv.PINPolicy, touch piv.TouchPolicy) ssh.PublicKey {
 	e.t.Helper()
 	yk := e.open()
 	defer yk.Close()
-	cardPIN, mk := e.approve(yk)
-	pub, err := yk.GenerateKey(mk, piv.SlotAuthentication, piv.Key{
+	e.testCredentials(yk)
+	pub, err := yk.GenerateKey(testKey, piv.SlotAuthentication, piv.Key{
 		Algorithm:   piv.AlgorithmEC256,
 		PINPolicy:   pin,
 		TouchPolicy: touch,
@@ -459,16 +466,13 @@ func (e *env) provision(pin piv.PINPolicy, touch piv.TouchPolicy) ssh.PublicKey 
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if err := yk.SetCertificate(mk, piv.SlotAuthentication, cert); err != nil {
+	if err := yk.SetCertificate(testKey, piv.SlotAuthentication, cert); err != nil {
 		e.t.Fatal(err)
 	}
 	key, err := ssh.NewPublicKey(pub)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.pin = cardPIN
 	return key
 }
 
@@ -608,8 +612,8 @@ func compositeKey(t *testing.T, sshType string, a, b crypto.PublicKey) ssh.Publi
 	return key
 }
 
-// addKey provisions a key of kind in slot (0x9a or a retired slot) with
-// keyTouchPolicy, returning its SSH public key.
+// addKey sets test credentials and provisions a key of kind in slot (0x9a or a
+// retired slot) with keyTouchPolicy, returning its SSH public key.
 func (e *env) addKey(slot uint32, kind keyKind, pin piv.PINPolicy) ssh.PublicKey {
 	e.t.Helper()
 	yk := e.open()
@@ -619,8 +623,8 @@ func (e *env) addKey(slot uint32, kind keyKind, pin piv.PINPolicy) ssh.PublicKey
 	if slot != 0x9a {
 		s = e.retired(slot)
 	}
-	cardPIN, mk := e.approve(yk)
-	pub, err := yk.GenerateKey(mk, s, piv.Key{
+	e.testCredentials(yk)
+	pub, err := yk.GenerateKey(testKey, s, piv.Key{
 		Algorithm:   kind.alg,
 		PINPolicy:   pin,
 		TouchPolicy: keyTouchPolicy,
@@ -628,16 +632,12 @@ func (e *env) addKey(slot uint32, kind keyKind, pin piv.PINPolicy) ssh.PublicKey
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	e.mu.Lock()
-	e.pin = cardPIN
-	e.mu.Unlock()
-
 	if kind.stored == nil {
 		cert, err := newUnsignedCertificate(pub)
 		if err != nil {
 			e.t.Fatal(err)
 		}
-		if err := yk.SetCertificate(mk, s, cert); err != nil {
+		if err := yk.SetCertificate(testKey, s, cert); err != nil {
 			e.t.Fatal(err)
 		}
 		key, err := ssh.NewPublicKey(pub)
@@ -648,7 +648,7 @@ func (e *env) addKey(slot uint32, kind keyKind, pin piv.PINPolicy) ssh.PublicKey
 	}
 
 	if pin != piv.PINPolicyNever {
-		if err := yk.VerifyPIN(cardPIN); err != nil {
+		if err := yk.VerifyPIN(testPIN); err != nil {
 			e.t.Fatal(err)
 		}
 	}
@@ -656,7 +656,7 @@ func (e *env) addKey(slot uint32, kind keyKind, pin piv.PINPolicy) ssh.PublicKey
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if err := pivhybrid.SetStoredKey(yk, mk, s, pub, pin, stored); err != nil {
+	if err := pivhybrid.SetStoredKey(yk, testKey, s, pub, pin, stored); err != nil {
 		e.t.Fatal(err)
 	}
 	ext, err := pivhybrid.Extension(stored.Public())
@@ -667,7 +667,7 @@ func (e *env) addKey(slot uint32, kind keyKind, pin piv.PINPolicy) ssh.PublicKey
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if err := yk.SetCertificate(mk, s, cert); err != nil {
+	if err := yk.SetCertificate(testKey, s, cert); err != nil {
 		e.t.Fatal(err)
 	}
 	return compositeKey(e.t, kind.sshType, pub, stored.Public())
