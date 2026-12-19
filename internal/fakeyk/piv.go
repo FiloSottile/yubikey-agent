@@ -196,6 +196,19 @@ func (c *Card) resetPIV() {
 	c.pivSession = pivSession{}
 }
 
+func (c *Card) managementKeyIsDefault() bool {
+	return c.managementAlg == c.fw.defaultManagementAlg && bytes.Equal(c.managementKey, defaultManagementKey)
+}
+
+// fipsApproved reports whether the card allows operations gated on changing
+// all three factory credentials.
+func (c *Card) fipsApproved() bool {
+	if !c.fw.fipsApprovedGate {
+		return true
+	}
+	return c.pin != defaultPIN && c.puk != defaultPUK && !c.managementKeyIsDefault()
+}
+
 func validSlot(key byte) bool {
 	switch {
 	case key == 0x9a, key == 0x9c, key == 0x9d, key == 0x9e:
@@ -312,6 +325,15 @@ func validPIN(pin [8]byte) bool {
 	return n >= 6 && bytes.Count(pin[n:], []byte{0xff}) == 8-n
 }
 
+// pinRejected reports whether the firmware rejects an otherwise valid new
+// PIN or PUK under its length or complexity rules.
+func (c *Card) pinRejected(pin [8]byte) bool {
+	if c.fw.longPIN && bytes.IndexByte(pin[:], 0xff) != -1 {
+		return true
+	}
+	return c.fw.pinComplexity && (pin == defaultPUK || bytes.Count(pin[:], []byte{pin[0]}) == len(pin))
+}
+
 func (c *Card) verify(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 	switch {
 	case p1 == 0xff && p2 == keyPIN && len(data) == 0:
@@ -379,7 +401,7 @@ func (c *Card) changeReference(p1, p2 byte, data []byte) ([]byte, uint16, error)
 		}
 		return nil, swIncorrectData, nil
 	}
-	if c.fw.longPIN && bytes.IndexByte(new[:], 0xff) != -1 {
+	if c.pinRejected(new) {
 		return nil, swConditionsNotMet, nil
 	}
 	if p2 == keyPUK && bytes.IndexByte(new[:], 0xff) != -1 {
@@ -407,6 +429,9 @@ func (c *Card) resetRetry(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 	}
 	if c.pukTries == 0 {
 		return nil, 0, notModeled("RESET RETRY COUNTER with a blocked PUK")
+	}
+	if c.pinRejected(pin) {
+		return nil, swConditionsNotMet, nil
 	}
 	c.pin = pin
 	c.pinTries = maxTries
@@ -639,6 +664,9 @@ func (c *Card) generate(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 		}
 		return nil, swWrongParameters, nil
 	}
+	if !c.fipsApproved() {
+		return nil, swConditionsNotMet, nil
+	}
 	tmpl, err := parseTLVs(data)
 	if err != nil || len(tmpl) != 1 || tmpl[0].tag != 0xac {
 		return nil, 0, notModeled("GENERATE ASYMMETRIC KEY PAIR with data %x", data)
@@ -670,10 +698,13 @@ func (c *Card) generate(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 		if s.pinPolicy != 0 || s.touchPolicy != 0 {
 			return nil, 0, notModeled("GENERATE ASYMMETRIC KEY PAIR with only one policy")
 		}
-		s.pinPolicy, s.touchPolicy = defaultPolicies(p2)
+		s.pinPolicy, s.touchPolicy = c.fw.defaultPolicies(p2)
 		if s.pinPolicy == 0 {
 			return nil, 0, notModeled("GENERATE ASYMMETRIC KEY PAIR in %#02x without policies", p2)
 		}
+	}
+	if s.pinPolicy == pinPolicyNever && !c.fw.pinPolicyNever {
+		return nil, swIncorrectData, nil
 	}
 	switch {
 	case s.alg == algECCP256:
@@ -682,7 +713,7 @@ func (c *Card) generate(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 		s.key, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	case s.alg == algEd25519 && c.fw.ed25519:
 		_, s.key, err = ed25519.GenerateKey(rand.Reader)
-	case s.alg == algX25519 && c.fw.ed25519:
+	case s.alg == algX25519 && c.fw.x25519:
 		s.key, err = ecdh.X25519().GenerateKey(rand.Reader)
 	case s.alg == algMLDSA44 && c.fw.mldsa:
 		s.key, err = mldsa.GenerateKey(mldsa.MLDSA44())
@@ -704,14 +735,17 @@ func (c *Card) generate(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 
 // defaultPolicies returns the default PIN and touch policies for slot when
 // omitted during key generation, or (0, 0) if unmodeled.
-func defaultPolicies(slot byte) (pin, touch byte) {
+func (f *Firmware) defaultPolicies(slot byte) (pin, touch byte) {
 	switch slot {
-	case 0x9a, 0x9d, 0x85:
+	case 0x9a, 0x9d, 0x82, 0x85:
 		return pinPolicyOnce, touchPolicyNever
 	case 0x9c:
 		return pinPolicyAlways, touchPolicyNever
 	case 0x9e:
-		return pinPolicyNever, touchPolicyNever
+		if f.pinPolicyNever {
+			return pinPolicyNever, touchPolicyNever
+		}
+		return pinPolicyOnce, touchPolicyNever
 	}
 	return 0, 0
 }
@@ -732,6 +766,9 @@ func (c *Card) getData(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 	}
 	if pinProtected[id] && !c.pinVerified {
 		return nil, swSecurityStatus, nil
+	}
+	if pinProtected[id] && !c.fipsApproved() {
+		return nil, swConditionsNotMet, nil
 	}
 	obj, ok := c.objects[id]
 	if !ok {
@@ -828,10 +865,9 @@ func (c *Card) getMetadata(p1, p2 byte) ([]byte, uint16, error) {
 	var out []byte
 	switch {
 	case p2 == keyManagement:
-		isDefault := c.managementAlg == c.fw.defaultManagementAlg && bytes.Equal(c.managementKey, defaultManagementKey)
 		out = append(out, encodeTLV(0x01, []byte{c.managementAlg})...)
 		out = append(out, encodeTLV(0x02, []byte{0x00, touchPolicyNever})...)
-		out = append(out, encodeTLV(0x05, flag(isDefault))...)
+		out = append(out, encodeTLV(0x05, flag(c.managementKeyIsDefault()))...)
 	case p2 == keyPIN:
 		out = append(out, encodeTLV(0x01, []byte{0xff})...)
 		out = append(out, encodeTLV(0x05, flag(c.pin == defaultPIN))...)
@@ -892,6 +928,7 @@ var (
 	oidSerialNumber    = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 41482, 3, 7}
 	oidKeyPolicy       = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 41482, 3, 8}
 	oidFormFactor      = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 41482, 3, 9}
+	oidFIPSMode        = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 41482, 3, 10}
 
 	oidBasicConstraints = asn1.ObjectIdentifier{2, 5, 29, 19}
 )
@@ -922,6 +959,9 @@ func (c *Card) initAttestation() {
 		tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, pkix.Extension{
 			Id: oidBasicConstraints, Critical: true, Value: []byte{0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01, 0x00},
 		})
+	}
+	if len(c.fw.fipsOID) > 0 {
+		tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, pkix.Extension{Id: oidFIPSMode, Value: c.fw.fipsOID})
 	}
 	parent := *tmpl
 	parent.Subject = tmpl.Issuer

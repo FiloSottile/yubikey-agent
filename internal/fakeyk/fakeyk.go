@@ -67,6 +67,11 @@ type Firmware struct {
 	// version 0.0.1 and the real version lives in the management applet's
 	// device info.
 	prerelease bool
+	// fips reports whether this is a FIPS firmware profile.
+	fips bool
+	// fipsOID is the value of extension 1.3.6.1.4.1.41482.3.10 in the device
+	// attestation certificate (5FFF01), or nil for non-FIPS firmware.
+	fipsOID []byte
 
 	// formFactor is the form factor byte included in attestation certificates,
 	// or 0 if omitted.
@@ -94,10 +99,18 @@ type Firmware struct {
 	tdesManagementKey bool
 	// defaultManagementAlg is the algorithm of the factory default management key.
 	defaultManagementAlg byte
-	// ed25519 reports whether slots support Ed25519 and X25519 keys.
+	// ed25519 reports whether slots support Ed25519 keys.
 	ed25519 bool
+	// x25519 reports whether slots support X25519 keys.
+	x25519 bool
 	// mldsa reports whether slots support ML-DSA keys.
 	mldsa bool
+	// pinPolicyNever reports whether key generation accepts PINPolicyNever
+	// and uses it by default for slot 9e.
+	pinPolicyNever bool
+	// fipsApprovedGate reports whether PIN-protected GET DATA and GENERATE
+	// return SW 6985 until the PIN, PUK, and management key are all non-default.
+	fipsApprovedGate bool
 
 	// logout reports whether VERIFY with P1=0xff clears PIN verification.
 	logout bool
@@ -125,8 +138,11 @@ type Firmware struct {
 	// modifying or deleting an object crashes if a newer object exceeds this
 	// size. Zero disables the bug.
 	fragileObject int
-	// longPIN requires new PINs and PUKs to be 8 characters (YubiKey 5 FIPS).
+	// longPIN requires new PINs and PUKs to be 8 characters.
 	longPIN bool
+	// pinComplexity reports whether new PINs and PUKs equal to the default
+	// PUK or consisting of a single repeated byte are rejected with SW 6985.
+	pinComplexity bool
 	// functionNotSupported returns SW 6A81 instead of 6D00 when GET METADATA
 	// is unsupported.
 	functionNotSupported bool
@@ -141,12 +157,35 @@ var (
 		chunk:                 254,
 		tdesManagementKey:     true,
 		defaultManagementAlg:  alg3DES,
+		pinPolicyNever:        true,
 		selectForgets:         true,
 		failedSelectDeselects: true,
 		commandsAgePIN:        true,
 		maxCommand:            3072,
 		storage:               51193,
 		fragileObject:         2805,
+	}
+	// Firmware543FIPS models a YubiKey 5C Nano FIPS with OTP enabled.
+	Firmware543FIPS = &Firmware{
+		version:              [3]byte{5, 4, 3},
+		fips:                 true,
+		fipsOID:              []byte{0x02, 0x01, 0x07},
+		formFactor:           0x84,
+		attestationCA:        true,
+		otp:                  true,
+		chunk:                256,
+		moreZero:             true,
+		serialInPIV:          true,
+		metadata:             true,
+		aesManagementKey:     true,
+		tdesManagementKey:    true,
+		defaultManagementAlg: alg3DES,
+		pinPolicyNever:       true,
+		logout:               true,
+		wrongPINForgets:      true,
+		commandsAgePIN:       true,
+		maxCommand:           3072,
+		storage:              51193,
 	}
 	// Firmware571 models a YubiKey 5Ci with FIDO and CCID enabled.
 	Firmware571 = &Firmware{
@@ -161,10 +200,34 @@ var (
 		tdesManagementKey:    true,
 		defaultManagementAlg: algAES192,
 		ed25519:              true,
+		x25519:               true,
+		pinPolicyNever:       true,
 		logout:               true,
 		wrongPINForgets:      true,
 		maxCommand:           3072,
 		storage:              51193,
+	}
+	// Firmware574FIPS models a YubiKey 5C Nano FIPS with OTP disabled.
+	Firmware574FIPS = &Firmware{
+		version:              [3]byte{5, 7, 4},
+		fips:                 true,
+		fipsOID:              []byte{0x02, 0x01, 0x08},
+		formFactor:           0x84,
+		attestationCA:        true,
+		chunk:                256,
+		moreZero:             true,
+		serialInPIV:          true,
+		metadata:             true,
+		aesManagementKey:     true,
+		defaultManagementAlg: algAES192,
+		ed25519:              true,
+		fipsApprovedGate:     true,
+		logout:               true,
+		wrongPINForgets:      true,
+		maxCommand:           3072,
+		storage:              51193,
+		longPIN:              true,
+		pinComplexity:        true,
 	}
 )
 
@@ -184,17 +247,6 @@ var Firmware600Beta = func() *Firmware {
 	return &fw
 }()
 
-// Firmware574FIPS extends [Firmware571] with the YubiKey 5 FIPS rule that a
-// new PIN or PUK must be 8 characters (returning SW 6985 otherwise), based on
-// github.com/igloo22225/lugh rather than direct hardware observation. It is
-// omitted from [Firmwares] and used only by tests that request it explicitly.
-var Firmware574FIPS = func() *Firmware {
-	fw := *Firmware571
-	fw.version = [3]byte{5, 7, 4}
-	fw.longPIN = true
-	return &fw
-}()
-
 // Firmware437NotSupported is [Firmware437] modified to return SW 6A81
 // (function not supported) instead of 6D00 for GET METADATA. It is based on
 // github.com/igloo22225/lugh rather than direct hardware observation and is
@@ -207,15 +259,21 @@ var Firmware437NotSupported = func() *Firmware {
 
 // Firmwares returns all supported firmware profiles.
 func Firmwares() []*Firmware {
-	return []*Firmware{Firmware437, Firmware571, Firmware600Beta}
+	return []*Firmware{Firmware437, Firmware543FIPS, Firmware571, Firmware574FIPS, Firmware600Beta}
 }
 
+// FIPS reports whether this is a FIPS firmware profile.
+func (f *Firmware) FIPS() bool { return f.fips }
+
 // String returns the firmware version formatted as "major.minor.patch", with
-// ".beta.1" appended for pre-release firmware.
+// ".beta.1" appended for pre-release firmware and " FIPS" for FIPS firmware.
 func (f *Firmware) String() string {
 	s := fmt.Sprintf("%d.%d.%d", f.version[0], f.version[1], f.version[2])
 	if f.prerelease {
 		s += ".beta.1"
+	}
+	if f.fips {
+		s += " FIPS"
 	}
 	return s
 }

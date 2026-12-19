@@ -96,17 +96,21 @@ func (b serialBackend) Connect(reader string, mode piv.ShareMode) (piv.Conn, err
 	if err != nil {
 		return nil, err
 	}
-	// PIV supports GET SERIAL from firmware 5.0; the OTP applet supports it on
-	// all firmware versions.
+	// Fall back to OTP for firmware before 5.0. Newer keys support PIV GET
+	// SERIAL and may have OTP disabled.
 	for _, cmd := range [][]byte{
 		{0x00, 0xa4, 0x04, 0x00, 0x05, 0xa0, 0x00, 0x00, 0x03, 0x08},
 		{0x00, 0xf8, 0x00, 0x00},
 		{0x00, 0xa4, 0x04, 0x00, 0x08, 0xa0, 0x00, 0x00, 0x05, 0x27, 0x20, 0x01, 0x01},
 		{0x00, 0x01, 0x10, 0x00},
 	} {
-		if _, err := c.Transmit(cmd); err != nil {
+		resp, err := c.Transmit(cmd)
+		if err != nil {
 			c.Close(piv.LeaveCard)
 			return nil, err
+		}
+		if cmd[1] == 0xf8 && len(resp) == 6 && resp[4] == 0x90 && resp[5] == 0x00 {
+			break
 		}
 	}
 	return c, nil
@@ -122,7 +126,7 @@ func TestHardwareKeys(t *testing.T) {
 		for _, tt := range hardwareTests {
 			t.Run(k.String()+"/"+tt.name, func(t *testing.T) {
 				k.Reset(t)
-				e := &env{t: t, version: k.Version, serial: k.Serial}
+				e := &env{t: t, version: k.Version, fips: k.FIPS, serial: k.Serial}
 				log.SetOutput(io.MultiWriter(t.Output(), logWriter{e}))
 				t.Cleanup(func() { log.SetOutput(os.Stderr) })
 				e.agent = &Agent{

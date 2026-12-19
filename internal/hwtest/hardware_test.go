@@ -38,9 +38,7 @@ func TestHardwareReset(t *testing.T) {
 			if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
 				t.Errorf("the default PIN: %v", err)
 			}
-			if err := yk.SetPUK(piv.DefaultPUK, piv.DefaultPUK); err != nil {
-				t.Errorf("the default PUK: %v", err)
-			}
+			checkDefaultPUK(t, yk)
 			if _, err := yk.Certificate(piv.SlotAuthentication); !errors.Is(err, piv.ErrNotFound) {
 				t.Errorf("Certificate() of an empty slot: %v", err)
 			}

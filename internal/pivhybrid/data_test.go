@@ -15,7 +15,6 @@ import (
 	"errors"
 	"testing"
 
-	"filippo.io/yubikey-agent/internal/fakeyk"
 	"filippo.io/yubikey-agent/internal/piv"
 )
 
@@ -70,9 +69,10 @@ func wantNoEntry(t *testing.T, yk *piv.YubiKey, s piv.Slot, pub crypto.PublicKey
 }
 
 func TestEntryPlaintext(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, yk *piv.YubiKey, _ func() *piv.YubiKey) {
+	eachFirmware(t, func(t *testing.T, c *testCard) {
+		yk, mk := c.yk, c.mk
 		s := slot(t, 0x82)
-		pub := generate(t, yk, s, piv.PINPolicyOnce)
+		pub := generate(t, c, s)
 		wantNoEntry(t, yk, s, pub, "example.com/a")
 
 		if err := writeEntry(yk, mk, s, pub, "example.com/a", []byte("first"), false); err != nil {
@@ -96,7 +96,7 @@ func TestEntryPlaintext(t *testing.T) {
 
 		// Slots have independent data objects.
 		s2 := slot(t, 0x95)
-		pub2 := generate(t, yk, s2, piv.PINPolicyOnce)
+		pub2 := generate(t, c, s2)
 		wantNoEntry(t, yk, s2, pub2, "example.com/a")
 		if err := writeEntry(yk, mk, s2, pub2, "example.com/a", []byte("other slot"), false); err != nil {
 			t.Fatal(err)
@@ -120,14 +120,15 @@ func TestEntryPlaintext(t *testing.T) {
 }
 
 func TestEntrySealed(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, yk *piv.YubiKey, _ func() *piv.YubiKey) {
+	eachFirmware(t, func(t *testing.T, c *testCard) {
+		yk, mk := c.yk, c.mk
 		s := slot(t, 0x82)
-		pub := generate(t, yk, s, piv.PINPolicyOnce)
+		pub := generate(t, c, s)
 		const name = "example.com/secret"
 		if err := writeEntry(yk, mk, s, pub, name, []byte("secret"), true); !errors.Is(err, piv.ErrSecurityStatus) {
 			t.Errorf("SetEntry of a sealed entry without the PIN: %v, want ErrSecurityStatus", err)
 		}
-		verify(t, yk)
+		verify(t, c)
 		if _, err := yk.Object(irisID); !errors.Is(err, piv.ErrNotFound) {
 			t.Fatalf("there is an Iris object after a failed SetEntry: %v", err)
 		}
@@ -152,7 +153,7 @@ func TestEntrySealed(t *testing.T) {
 			t.Error("sealing the same value twice gives the same object")
 		}
 		s2 := slot(t, 0x83)
-		pub2 := generate(t, yk, s2, piv.PINPolicyOnce)
+		pub2 := generate(t, c, s2)
 		if err := writeEntry(yk, mk, s2, pub2, name, []byte("secret 2"), true); err != nil {
 			t.Fatal(err)
 		}
@@ -222,51 +223,33 @@ func openByHand(t *testing.T, sealingKey, obj []byte, id uint32, pub crypto.Publ
 }
 
 func TestSealedNeedsPIN(t *testing.T) {
-	for _, fw := range fakeyk.Firmwares() {
-		t.Run(fw.String(), func(t *testing.T) {
-			client := piv.Client{Backend: fakeyk.NewBackend(fakeyk.NewTest(t, fw, 12345678))}
-			readers, err := client.Cards()
-			if err != nil || len(readers) != 1 {
-				t.Fatalf("Cards() = %v, %v, want one reader", readers, err)
-			}
-			yk, err := client.Open(readers[0])
-			if err != nil {
-				t.Fatal(err)
-			}
-			s := slot(t, 0x82)
-			pub := generate(t, yk, s, piv.PINPolicyOnce)
-			verify(t, yk)
-			if err := writeEntry(yk, mk, s, pub, "example.com/secret", []byte("secret"), true); err != nil {
-				t.Fatal(err)
-			}
-			if err := writeEntry(yk, mk, s, pub, "example.com/plain", []byte("plain"), false); err != nil {
-				t.Fatal(err)
-			}
-			// Reset the card to clear PIN verification.
-			if err := yk.CloseWith(piv.ResetCard); err != nil {
-				t.Fatal(err)
-			}
+	eachFirmware(t, func(t *testing.T, c *testCard) {
+		s := slot(t, 0x82)
+		pub := generate(t, c, s)
+		verify(t, c)
+		if err := writeEntry(c.yk, c.mk, s, pub, "example.com/secret", []byte("secret"), true); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeEntry(c.yk, c.mk, s, pub, "example.com/plain", []byte("plain"), false); err != nil {
+			t.Fatal(err)
+		}
 
-			yk, err = client.Open(readers[0])
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer yk.Close()
-			wantEntry(t, yk, s, pub, "example.com/plain", "plain", false)
-			if got, sealed, err := readEntry(yk, s, pub, "example.com/secret"); !errors.Is(err, piv.ErrSecurityStatus) || !sealed {
-				t.Errorf("without the PIN, Entry = %q, %v, %v, want ErrSecurityStatus for a sealed entry", got, sealed, err)
-			}
-			verify(t, yk)
-			wantEntry(t, yk, s, pub, "example.com/secret", "secret", true)
-		})
-	}
+		c.reopen()
+		wantEntry(t, c.yk, s, pub, "example.com/plain", "plain", false)
+		if got, sealed, err := readEntry(c.yk, s, pub, "example.com/secret"); !errors.Is(err, piv.ErrSecurityStatus) || !sealed {
+			t.Errorf("without the PIN, Entry = %q, %v, %v, want ErrSecurityStatus for a sealed entry", got, sealed, err)
+		}
+		verify(t, c)
+		wantEntry(t, c.yk, s, pub, "example.com/secret", "secret", true)
+	})
 }
 
 func TestOtherWriters(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, yk *piv.YubiKey, _ func() *piv.YubiKey) {
+	eachFirmware(t, func(t *testing.T, c *testCard) {
+		yk, mk := c.yk, c.mk
 		s := slot(t, 0x82)
-		pub := generate(t, yk, s, piv.PINPolicyOnce)
-		verify(t, yk)
+		pub := generate(t, c, s)
+		verify(t, c)
 
 		// Iris object using long-form BER length and unknown fields (including
 		// a two-byte tag).
@@ -310,10 +293,11 @@ func TestOtherWriters(t *testing.T) {
 }
 
 func TestSealingKeyAdded(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, yk *piv.YubiKey, _ func() *piv.YubiKey) {
+	eachFirmware(t, func(t *testing.T, c *testCard) {
+		yk, mk := c.yk, c.mk
 		s := slot(t, 0x82)
-		pub := generate(t, yk, s, piv.PINPolicyOnce)
-		verify(t, yk)
+		pub := generate(t, c, s)
+		verify(t, c)
 		if err := yk.SetObject(mk, irisID, []byte{0xe1, 0x03, 0xc2, 0x01, 0x07}); err != nil {
 			t.Fatal(err)
 		}
@@ -329,10 +313,11 @@ func TestSealingKeyAdded(t *testing.T) {
 }
 
 func TestUnusable(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, yk *piv.YubiKey, _ func() *piv.YubiKey) {
+	eachFirmware(t, func(t *testing.T, c *testCard) {
+		yk, mk := c.yk, c.mk
 		s := slot(t, 0x82)
-		pub := generate(t, yk, s, piv.PINPolicyOnce)
-		verify(t, yk)
+		pub := generate(t, c, s)
+		verify(t, c)
 		b := binding(t, pub)
 		good := rawEntry("example.com/a", 0, []byte("a"))
 

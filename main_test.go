@@ -534,18 +534,20 @@ func testConcurrent(t *testing.T, e *env) {
 func TestPINPolicy(t *testing.T) { eachFirmware(t, testPINPolicy) }
 
 func testPINPolicy(t *testing.T, e *env) {
-	key := e.provision(piv.PINPolicyNever, piv.TouchPolicyNever)
-	for i := range 2 {
-		if err := e.sign(key); err != nil {
-			t.Fatalf("PIN policy never, signature %d: %v", i+1, err)
+	if e.pinPolicyNever() {
+		key := e.provision(piv.PINPolicyNever, piv.TouchPolicyNever)
+		for i := range 2 {
+			if err := e.sign(key); err != nil {
+				t.Fatalf("PIN policy never, signature %d: %v", i+1, err)
+			}
 		}
+		if got := e.prompts(); len(got) != 0 {
+			t.Errorf("PIN policy never: the user was asked for the PIN %d times", len(got))
+		}
+		e.agent.Close()
 	}
-	if got := e.prompts(); len(got) != 0 {
-		t.Errorf("PIN policy never: the user was asked for the PIN %d times", len(got))
-	}
-	e.agent.Close()
 
-	key = e.provision(piv.PINPolicyAlways, piv.TouchPolicyNever)
+	key := e.provision(piv.PINPolicyAlways, piv.TouchPolicyNever)
 	for i := range 2 {
 		if err := e.sign(key); err != nil {
 			t.Fatalf("PIN policy always, signature %d: %v", i+1, err)
@@ -650,17 +652,21 @@ func testHybridPINPolicies(t *testing.T, e *env) {
 	var always, never []ssh.PublicKey
 	for i, kind := range kinds {
 		always = append(always, e.addKey(0x82+2*uint32(i), kind, piv.PINPolicyAlways))
-		never = append(never, e.addKey(0x83+2*uint32(i), kind, piv.PINPolicyNever))
+		if e.pinPolicyNever() {
+			never = append(never, e.addKey(0x83+2*uint32(i), kind, piv.PINPolicyNever))
+		}
 	}
 	for i, kind := range kinds {
 		prompts := len(e.prompts())
-		for n := range 2 {
-			if err := e.sign(never[i]); err != nil {
-				t.Errorf("%s in the slot: signature %d with PIN policy never: %v", kind.inSlot, n+1, err)
+		if e.pinPolicyNever() {
+			for n := range 2 {
+				if err := e.sign(never[i]); err != nil {
+					t.Errorf("%s in the slot: signature %d with PIN policy never: %v", kind.inSlot, n+1, err)
+				}
 			}
-		}
-		if got := len(e.prompts()) - prompts; got != 0 {
-			t.Errorf("%s in the slot: the user was asked for the PIN %d times for a key with PIN policy never", kind.inSlot, got)
+			if got := len(e.prompts()) - prompts; got != 0 {
+				t.Errorf("%s in the slot: the user was asked for the PIN %d times for a key with PIN policy never", kind.inSlot, got)
+			}
 		}
 		for n := range 2 {
 			if err := e.sign(always[i]); err != nil {
@@ -681,14 +687,15 @@ func testHybridBroken(t *testing.T, e *env) {
 	for i, kind := range e.hybrids() {
 		base := 0x82 + 3*uint32(i)
 		yk := e.open()
-		if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		pin, mk := e.approve(yk)
+		if err := yk.VerifyPIN(pin); err != nil {
 			t.Fatal(err)
 		}
 		// Slot base has a hybrid certificate with no stored key; slot
 		// base+1 has a stored key that doesn't match its certificate.
 		for n := range uint32(2) {
 			s := e.retired(base + n)
-			pub, err := yk.GenerateKey(piv.DefaultManagementKey, s, piv.Key{
+			pub, err := yk.GenerateKey(mk, s, piv.Key{
 				Algorithm:   kind.alg,
 				PINPolicy:   piv.PINPolicyOnce,
 				TouchPolicy: keyTouchPolicy,
@@ -705,7 +712,7 @@ func testHybridBroken(t *testing.T, e *env) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := pivhybrid.SetStoredKey(yk, piv.DefaultManagementKey, s, pub, piv.PINPolicyOnce, stored); err != nil {
+				if err := pivhybrid.SetStoredKey(yk, mk, s, pub, piv.PINPolicyOnce, stored); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -717,7 +724,7 @@ func testHybridBroken(t *testing.T, e *env) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := yk.SetCertificate(piv.DefaultManagementKey, s, cert); err != nil {
+			if err := yk.SetCertificate(mk, s, cert); err != nil {
 				t.Fatal(err)
 			}
 			broken[fmt.Sprintf("Slot %02x", base+n)] = true
@@ -756,8 +763,9 @@ func testOtherSlots(t *testing.T, e *env) {
 	key := e.addKey(0x83, kindP384, piv.PINPolicyOnce)
 
 	yk := e.open()
+	_, mk := e.approve(yk)
 	s82, _ := piv.RetiredKeyManagementSlot(0x82)
-	pub, err := yk.GenerateKey(piv.DefaultManagementKey, s82, piv.Key{
+	pub, err := yk.GenerateKey(mk, s82, piv.Key{
 		Algorithm:   piv.AlgorithmEC256,
 		PINPolicy:   piv.PINPolicyOnce,
 		TouchPolicy: keyTouchPolicy,
@@ -769,12 +777,12 @@ func testOtherSlots(t *testing.T, e *env) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := yk.SetCertificate(piv.DefaultManagementKey, s82, cert); err != nil {
+	if err := yk.SetCertificate(mk, s82, cert); err != nil {
 		t.Fatal(err)
 	}
 	// Also verify non-certificate data in a retired slot is ignored.
 	s84, _ := piv.RetiredKeyManagementSlot(0x84)
-	if err := yk.SetObject(piv.DefaultManagementKey, s84.Object, []byte("not a certificate")); err != nil {
+	if err := yk.SetObject(mk, s84.Object, []byte("not a certificate")); err != nil {
 		t.Fatal(err)
 	}
 	yk.Close()

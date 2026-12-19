@@ -6,6 +6,8 @@
 package hwtest
 
 import (
+	"crypto/x509"
+	"encoding/asn1"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +24,7 @@ const PIN = "testtest"
 type Key struct {
 	Serial  uint32
 	Version piv.Version
+	FIPS    bool
 
 	reader  string
 	allowed []uint32
@@ -34,6 +37,9 @@ type Key struct {
 
 // String returns the key's firmware version and serial number.
 func (k *Key) String() string {
+	if k.FIPS {
+		return fmt.Sprintf("%d.%d.%d FIPS #%d", k.Version.Major, k.Version.Minor, k.Version.Patch, k.Serial)
+	}
 	return fmt.Sprintf("%d.%d.%d #%d", k.Version.Major, k.Version.Minor, k.Version.Patch, k.Serial)
 }
 
@@ -117,6 +123,31 @@ func (k *Key) reset(rest bool) error {
 	return nil
 }
 
+// isFIPS checks for the FIPS extension in the PIV attestation certificate.
+func isFIPS(yk *piv.YubiKey) (bool, error) {
+	obj, err := yk.Object(0x5fff01)
+	if errors.Is(err, piv.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	tag, _, der, _, ok := readTLV(obj)
+	if !ok || tag != 0x70 {
+		return false, errors.New("invalid attestation certificate object")
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return false, err
+	}
+	for _, ext := range cert.Extensions {
+		if ext.Id.Equal(asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 41482, 3, 10}) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // enumerate discovers all readers on b using read-only commands and returns
 // them as Keys. It fails if any reader holds a card that cannot be identified
 // or whose serial number is not in allowed.
@@ -139,19 +170,26 @@ func enumerate(b piv.Backend, allowed []uint32) ([]*Key, error) {
 			yk.Close()
 			return nil, fmt.Errorf("hwtest: reader %q: reading the serial number: %w: %w", reader, err, errNotTestKey)
 		}
-		version, err := yk.Version()
-		yk.Close()
-		if err != nil {
-			return nil, fmt.Errorf("hwtest: reader %q: %w", reader, err)
-		}
 		if !slices.Contains(allowed, serial) {
+			yk.Close()
 			return nil, fmt.Errorf("hwtest: reader %q: YubiKey with serial number %d: %w", reader, serial, errNotTestKey)
 		}
 		if slices.ContainsFunc(keys, func(k *Key) bool { return k.Serial == serial }) {
+			yk.Close()
 			return nil, fmt.Errorf("hwtest: reader %q: second card with serial number %d", reader, serial)
 		}
+		version, err := yk.Version()
+		if err != nil {
+			yk.Close()
+			return nil, fmt.Errorf("hwtest: reader %q: %w", reader, err)
+		}
+		fips, err := isFIPS(yk)
+		yk.Close()
+		if err != nil {
+			return nil, fmt.Errorf("hwtest: reader %q: checking FIPS status: %w", reader, err)
+		}
 
-		k := &Key{Serial: serial, Version: version, reader: reader, allowed: allowed}
+		k := &Key{Serial: serial, Version: version, FIPS: fips, reader: reader, allowed: allowed}
 		k.backend = &guard{b: b, reader: reader, serial: serial, creds: &k.creds}
 		keys = append(keys, k)
 	}
