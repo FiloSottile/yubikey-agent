@@ -472,8 +472,9 @@ func setPUK(yk *piv.YubiKey, pin string, out io.Writer) error {
 }
 
 // enterPIN prompts for the existing PIN until verified and returns it along
-// with the card's PIN-protected metadata. On success, the PIN is verified and
-// the caller holds an open transaction and must call yk.End.
+// with the card's PIN-protected metadata. The metadata is nil if FIPS blocks
+// access until default credentials are changed. On success, the caller holds
+// an open transaction and must call yk.End.
 func enterPIN(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) ([]byte, *piv.Metadata, error) {
 	fmt.Fprintln(out, "🔐 This YubiKey is partially set up.")
 	fmt.Fprintln(out, "To complete setup, enter the PIN or Ctrl-C to stop (no keys will be deleted).")
@@ -521,6 +522,10 @@ func enterPIN(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) ([
 			rejected = append(rejected, string(pin))
 			continue
 		}
+		if errors.Is(err, piv.ErrConditionsNotSatisfied) {
+			// Metadata verified the PIN before attempting the protected read.
+			return pin, nil, nil
+		}
 		if err != nil {
 			yk.End()
 			return nil, nil, fmt.Errorf("Failed to read the Management Key from the device: %w", err)
@@ -553,7 +558,9 @@ func completeSetup(yk *piv.YubiKey, weak, defaultPIN bool, out io.Writer, readPI
 			return nil, fmt.Errorf("Failed to access the YubiKey: %w", err)
 		}
 		var err error
-		if m, err = yk.Metadata(piv.DefaultPIN); err != nil {
+		if m, err = yk.Metadata(piv.DefaultPIN); errors.Is(err, piv.ErrConditionsNotSatisfied) {
+			m = nil
+		} else if err != nil {
 			yk.End()
 			return nil, fmt.Errorf("Failed to read the Management Key from the device: %w", err)
 		}
@@ -564,14 +571,43 @@ func completeSetup(yk *piv.YubiKey, weak, defaultPIN bool, out io.Writer, readPI
 		}
 	}
 
-	// Verify we have a working management key (stored or default) before
-	// prompting for a new PIN or modifying the card. The default key may still
-	// be active if an earlier setup was interrupted before rotating it, and the
-	// pivman flag is ignored because other tools may omit it.
-	current := piv.DefaultManagementKey
-	if m.ManagementKey != nil && yk.AuthenticateManagementKey(*m.ManagementKey) == nil {
+	// Prefer a verified stored key regardless of the pivman flag. The default
+	// key may still be active if setup was interrupted before rotating it.
+	var current []byte
+	if m != nil && m.ManagementKey != nil && yk.AuthenticateManagementKey(*m.ManagementKey) == nil {
 		current = *m.ManagementKey
-	} else if err := yk.AuthenticateManagementKey(piv.DefaultManagementKey); err != nil {
+	} else if err := yk.AuthenticateManagementKey(piv.DefaultManagementKey); err == nil {
+		current = piv.DefaultManagementKey
+		if m == nil {
+			m = &piv.Metadata{}
+		}
+	} else if m == nil && errors.Is(err, piv.ErrSecurityStatus) {
+		// FIPS blocks the stored key until all credentials are non-default.
+		// Only defer verification if pivman says the key is stored and we
+		// can unlock it by changing a default PIN or PUK.
+		stored, serr := yk.ManagementKeyStored()
+		if serr != nil {
+			yk.End()
+			return nil, fmt.Errorf("Failed to read the YubiKey Manager data: %w", serr)
+		}
+		if !stored {
+			yk.End()
+			return nil, errManagementKey
+		}
+		canUnlock := string(pin) == piv.DefaultPIN
+		if !canUnlock {
+			pukDefault, perr := yk.PUKDefault()
+			if perr != nil && !errors.Is(perr, errors.ErrUnsupported) {
+				yk.End()
+				return nil, fmt.Errorf("Failed to check the PUK: %w", perr)
+			}
+			canUnlock = perr == nil && pukDefault
+		}
+		if !canUnlock {
+			yk.End()
+			return nil, errManagementKey
+		}
+	} else {
 		yk.End()
 		if errors.Is(err, piv.ErrSecurityStatus) {
 			return nil, errManagementKey
@@ -617,7 +653,8 @@ const pinNotice = "However, updating the PIN or PUK did work."
 // finishSetup completes setup after the PIN is set: verifying a newly chosen
 // PIN, rotating the default PUK and management key, setting the pivman flag,
 // and provisioning missing keys. current is the active management key and m is
-// the PIN-protected metadata. Must be called inside a transaction.
+// the PIN-protected metadata. Both are nil if FIPS blocks reading the stored
+// key until the default PIN or PUK is changed. Must run inside a transaction.
 func finishSetup(yk *piv.YubiKey, weak bool, pin string, newPIN bool, m *piv.Metadata, current []byte, out io.Writer) ([]*cardKey, error) {
 	if newPIN {
 		// Verify the new PIN so addKeys can seal hybrid stored keys.
@@ -625,12 +662,22 @@ func finishSetup(yk *piv.YubiKey, weak bool, pin string, newPIN bool, m *piv.Met
 			return nil, fmt.Errorf("Failed to verify the new PIN: %w", err)
 		}
 	}
-	// Rotate the default PUK when setup chose the PIN or when no management
-	// key is stored yet (meaning no other tool configured the card).
-	if newPIN || m.ManagementKey == nil {
+	// Rotate the default PUK if setup chose the PIN, FIPS blocks the stored
+	// key, or no management key is stored yet.
+	if newPIN || m == nil || m.ManagementKey == nil {
 		if err := setPUK(yk, pin, out); err != nil {
 			return nil, err
 		}
+	}
+	if m == nil {
+		var err error
+		if m, err = yk.Metadata(pin); err != nil {
+			return nil, fmt.Errorf("Failed to read the Management Key from the device: %w", err)
+		}
+		if m.ManagementKey == nil || yk.AuthenticateManagementKey(*m.ManagementKey) != nil {
+			return nil, errManagementKey
+		}
+		current = *m.ManagementKey
 	}
 	// Store and flag the management key before activating it so an unplug
 	// cannot orphan it.
