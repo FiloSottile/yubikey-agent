@@ -231,11 +231,29 @@ func testSetupUnknownManagementKey(t *testing.T, e *env, size int) {
 		}
 		yk.Close()
 
-		out, err := e.typeSetup(piv.DefaultPIN)
+		// Setup changes the default PIN (and PUK) before reading PIN-protected
+		// metadata, since firmware 5.7 FIPS refuses to read it earlier.
+		out, err := e.typeSetup(piv.DefaultPIN, "hunter22", "hunter22")
 		const message = "Setup can't work with this YubiKey: the management key\n" +
 			"is not the default and it is not PIN protected."
 		if err == nil || !strings.Contains(err.Error(), message) {
 			t.Errorf("setup: %v, want it to say that it can't get the management key\n%s", err, out)
+		}
+		if err == nil || !strings.Contains(err.Error(), pinNotice) {
+			t.Errorf("setup: %v, want it to say that it changed the PIN\n%s", err, out)
+		}
+
+		// On a second run, the PIN and PUK are already changed so pinNotice
+		// should not be printed.
+		out, err = e.typeSetup("hunter22")
+		if err == nil || !strings.Contains(err.Error(), message) {
+			t.Errorf("second setup: %v, want it to say that it can't get the management key\n%s", err, out)
+		}
+		if err == nil || strings.Contains(err.Error(), pinNotice) {
+			t.Errorf("second setup: %v, want it not to say that it changed the PIN\n%s", err, out)
+		}
+		if certs := e.certificates(); len(certs) != 0 {
+			t.Errorf("setup made %d keys without the management key", len(certs))
 		}
 	}
 }
@@ -471,6 +489,74 @@ func testSetupDefaultPIN(t *testing.T, e *env) {
 		t.Error("setup changed the management key")
 	}
 	e.signEach(publicKeys(out))
+}
+
+// TestSetupDefaultPUK verifies that setup rotates a default PUK before reading
+// a stored management key when another tool changed the PIN and management key
+// but left DefaultPUK (required on firmware 5.7 FIPS to read PIN-protected
+// metadata).
+func TestSetupDefaultPUK(t *testing.T) { eachFirmware(t, testSetupDefaultPUK) }
+
+func testSetupDefaultPUK(t *testing.T, e *env) {
+	yk := e.open()
+	mk := make([]byte, 24)
+	rand.Read(mk)
+	if err := yk.SetManagementKey(piv.DefaultManagementKey, mk); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.SetMetadata(mk, &piv.Metadata{ManagementKey: &mk}); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.SetManagementKeyStored(mk); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.SetPIN(piv.DefaultPIN, "hunter22"); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+
+	keys := e.completeSetup("hunter22")
+	e.credentials("hunter22", "hunter22")
+	if !bytes.Equal(e.managementKey("hunter22"), mk) {
+		t.Error("setup changed the management key")
+	}
+	e.signEach(keys)
+}
+
+// TestSetupOtherStoredData verifies that setup preserves unknown entries in
+// the PRINTED (0x5fc109) object when storing a management key, except on
+// firmware 5.7 FIPS where the object cannot be read before the default
+// management key is changed and must be overwritten.
+func TestSetupOtherStoredData(t *testing.T) { eachFirmware(t, testSetupOtherStoredData) }
+
+func testSetupOtherStoredData(t *testing.T, e *env) {
+	const protected = 0x5fc109
+	entry := []byte{0x8a, 0x01, 0x42}
+	yk := e.open()
+	if err := yk.SetObject(piv.DefaultManagementKey, protected, append([]byte{0x88, 0x03}, entry...)); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+
+	keys := e.setup("hunter22")
+	e.credentials("hunter22", "hunter22")
+	e.signEach(keys)
+
+	yk = e.otherProgram()
+	if err := yk.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	defer yk.End()
+	if err := yk.VerifyPIN("hunter22"); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := yk.Object(protected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := bytes.Contains(obj, entry), !e.fips57(); got != want {
+		t.Errorf("after setup, the object %x has the entry of the other tool: %v, want %v", obj, got, want)
+	}
 }
 
 // TestSetupLastTry verifies that setup does not spend the last PIN retry
