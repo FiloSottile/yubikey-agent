@@ -39,11 +39,19 @@ func otherKey(t *testing.T) ssh.PublicKey {
 	return key
 }
 
-// sameKeys reports whether the agent lists exactly the given keys, in order.
+// sameKeys reports whether the agent lists exactly the given keys, regardless
+// of order (key ordering is tested by TestHybridKeys and TestMakeKey).
 func sameKeys(listed []*agent.Key, keys []ssh.PublicKey) bool {
-	return slices.EqualFunc(listed, keys, func(l *agent.Key, k ssh.PublicKey) bool {
-		return bytes.Equal(l.Marshal(), k.Marshal())
-	})
+	var a, b []string
+	for _, l := range listed {
+		a = append(a, string(l.Marshal()))
+	}
+	for _, k := range keys {
+		b = append(b, string(k.Marshal()))
+	}
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }
 
 // TestList verifies that the agent lists the public keys created by setup with
