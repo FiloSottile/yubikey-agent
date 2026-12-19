@@ -5,7 +5,9 @@ provide a yubikey-agent as a package.
 
 Refer to [the README](README.md) for a list of distributions providing packages.
 
-First, install Go and the [`piv-go` dependencies](https://github.com/go-piv/piv-go#installation), build `yubikey-agent` and place it in `$PATH`.
+First, install Go, a C compiler, `pkg-config`, and the PC/SC Lite development files
+(`libpcsclite-dev` on Debian and Ubuntu, `pcsc-lite-devel` on Fedora, `pcsclite` on Arch).
+Then build `yubikey-agent` and place it in `$PATH`.
 
 ```text
 $ git clone https://filippo.io/yubikey-agent && cd yubikey-agent
@@ -14,7 +16,7 @@ $ go build && sudo cp yubikey-agent /usr/local/bin/
 
 Make sure you have a `pinentry` program that works for you (terminal-based or graphical) in `$PATH`.
 
-Use `yubikey-agent -setup` to create a new key on the YubiKey.
+Use `yubikey-agent -setup` to generate new keys on the YubiKey.
 
 ```text
 $ yubikey-agent -setup
