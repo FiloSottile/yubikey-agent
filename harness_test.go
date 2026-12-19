@@ -682,6 +682,26 @@ func (e *env) reader() string {
 	return readers[0]
 }
 
+// pukTries returns the remaining PUK retry count before the call. It probes
+// with a wrong PUK to read the counter from the error, then restores the retry
+// counter with a no-op SetPUK using the current puk.
+func (e *env) pukTries(puk string) int {
+	e.t.Helper()
+	yk := e.otherProgram()
+	if err := yk.Begin(); err != nil {
+		e.t.Fatal(err)
+	}
+	defer yk.End()
+	var wrong piv.AuthErr
+	if err := yk.SetPUK("wrongpuk", "wrongpuk"); !errors.As(err, &wrong) {
+		e.t.Fatalf("SetPUK with a wrong PUK: %v", err)
+	}
+	if err := yk.SetPUK(puk, puk); err != nil {
+		e.t.Fatalf("SetPUK with the PUK: %v", err)
+	}
+	return wrong.Retries + 1
+}
+
 // otherProgram opens a shared connection to the YubiKey, simulating a
 // concurrent tool such as ykman or age-plugin-yubikey.
 func (e *env) otherProgram() *piv.YubiKey {

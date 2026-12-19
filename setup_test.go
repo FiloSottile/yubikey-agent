@@ -112,6 +112,14 @@ func testSetupOlderVersion(t *testing.T, e *env) {
 	if !strings.Contains(out, "Wrong PIN") || !strings.Contains(out, "2 tries left") {
 		t.Errorf("setup doesn't say that the PIN was wrong, with the tries left:\n%s", out)
 	}
+	// Setup should recognize a YubiKey it previously configured, neither
+	// printing pukNotice nor spending a PUK retry probing DefaultPUK.
+	if strings.Contains(out, pukNotice) {
+		t.Errorf("setup says that it couldn't set the PUK of a YubiKey that an older version set up:\n%s", out)
+	}
+	if got := e.pukTries("hunter22"); got != 3 {
+		t.Errorf("after setup, the PUK has %d tries left, want 3", got)
+	}
 	printed := publicKeys(out)
 	if got, want := keyTypes(printed), append(e.defaultTypes(), key.Type()); !slices.Equal(got, want) {
 		t.Fatalf("setup printed keys of types %v, want %v", got, want)
@@ -1158,6 +1166,12 @@ func testSetupWeakKey(t *testing.T, e *env) {
 	out, err := e.typeSetup("hunter22")
 	if err != nil {
 		t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	if strings.Contains(out, pukNotice) {
+		t.Errorf("setup says that it couldn't set the PUK that it set before:\n%s", out)
+	}
+	if got := e.pukTries("hunter22"); got != 3 {
+		t.Errorf("after setup, the PUK has %d tries left, want 3", got)
 	}
 	printed := publicKeys(out)
 	if got, want := keyTypes(printed), append(e.defaultTypes(), e.weakType()); !slices.Equal(got, want) {
