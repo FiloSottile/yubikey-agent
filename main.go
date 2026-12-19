@@ -286,7 +286,7 @@ func (a *Agent) List() ([]*agent.Key, error) {
 	return out, nil
 }
 
-// list returns the YubiKey's usable keys ordered strongest first, or nil if no
+// list returns the YubiKey's usable keys in [cardKeys] order, or nil if no
 // YubiKey or usable key is found. When explain is true, it logs why no keys
 // are available.
 func (a *Agent) list(explain bool) ([]*cardKey, error) {
@@ -328,8 +328,13 @@ type cardKey struct {
 	hybrid bool // slot key paired with a piv-hybrid stored key
 }
 
-// cardKeys returns the YubiKey's usable keys ordered strongest first. Must be
-// called inside a transaction.
+// cardKeys returns the YubiKey's usable keys ordered most compatible first.
+// Must be called inside a transaction.
+//
+// Listing most compatible first keeps the first offered key stable when setup
+// adds stronger keys or clients gain support for newer key types (some tools
+// and servers identify the user by the first key). Order does not weaken
+// security: a server is only as strong as the weakest key it accepts.
 //
 // Slot 9a is always served regardless of issuer; retired slots (0x82-0x95) are
 // only served if their certificate was issued by yubikey-agent, so keys
@@ -379,16 +384,8 @@ func cardKeys(yk *piv.YubiKey) ([]*cardKey, error) {
 		}
 		keys = append(keys, k)
 	}
-	// Prefer yubikey-agent keys over third-party keys of the same type.
-	rank := func(k *cardKey) int {
-		r := 2 * keyRank(k.public.Type())
-		if !ownCertificate(k.cert) {
-			r++
-		}
-		return r
-	}
 	slices.SortStableFunc(keys, func(a, b *cardKey) int {
-		return cmp.Compare(rank(a), rank(b))
+		return cmp.Compare(keyRank(b), keyRank(a))
 	})
 	return keys, nil
 }
@@ -398,23 +395,27 @@ func ownCertificate(cert *x509.Certificate) bool {
 	return slices.Equal(cert.Issuer.Organization, []string{"yubikey-agent"})
 }
 
-// keyRank orders SSH key types strongest first so clients offer stronger keys
-// before hitting a server's MaxAuthTries limit. Key types yubikey-agent does
-// not generate (which can only come from slot 9a) sort last.
-func keyRank(keyType string) int {
-	switch keyType {
+// keyRank ranks keys strongest first (lower is stronger). Key types
+// yubikey-agent does not generate (which can only come from slot 9a) sort
+// last, and third-party keys sort after yubikey-agent keys of the same type.
+func keyRank(k *cardKey) int {
+	r := 10
+	switch k.public.Type() {
 	case ssh.KeyAlgoMLDSA87P384:
-		return 0
+		r = 0
 	case ssh.KeyAlgoMLDSA44Ed25519:
-		return 1
+		r = 2
 	case ssh.KeyAlgoECDSA384:
-		return 2
+		r = 4
 	case ssh.KeyAlgoED25519:
-		return 3
+		r = 6
 	case ssh.KeyAlgoECDSA256:
-		return 4
+		r = 8
 	}
-	return 5
+	if !ownCertificate(k.cert) {
+		r++
+	}
+	return r
 }
 
 // Signers returns a signer for each key on the YubiKey, delegating signing

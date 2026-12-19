@@ -591,19 +591,21 @@ func testHybridKeys(t *testing.T, e *env) {
 	add := func(slot uint32, kind keyKind) key {
 		return key{fmt.Sprintf("%02x", slot), e.addKey(slot, kind, piv.PINPolicyOnce)}
 	}
-	// Provision weakest first in out-of-order slots to verify sorting.
-	p256 := add(0x9a, kindP256)
+	// Provision in out-of-order slots to verify sorting (most compatible first).
+	want := []key{add(0x9a, kindP256)}
 	p384 := add(0x95, kindP384)
-	want := []key{p384, p256}
 	if e.ed25519() {
-		want = []key{p384, add(0x94, kindEd25519), p256}
-		want = append([]key{add(0x83, kindMLDSA44Ed25519)}, want...)
+		want = append(want, add(0x94, kindEd25519))
+	}
+	want = append(want, p384)
+	if e.ed25519() {
+		want = append(want, add(0x83, kindMLDSA44Ed25519))
 	}
 	if e.mldsa() {
 		// Equal-rank keys preserve slot order.
-		want = slices.Insert(want, 1, add(0x85, kindMLDSA44Ed25519Card))
+		want = append(want, add(0x85, kindMLDSA44Ed25519Card))
 	}
-	want = append([]key{add(0x84, kindMLDSA87P384)}, want...)
+	want = append(want, add(0x84, kindMLDSA87P384))
 
 	keys := e.keys()
 	if len(keys) != len(want) {
