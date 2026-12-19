@@ -39,7 +39,9 @@ import (
 // Returned errors are formatted for direct display to the user.
 func setupYK(client *piv.Client, reset, weak bool, in io.Reader, out io.Writer, readPIN func() ([]byte, error)) error {
 	yk, err := openYK(client, piv.Shared)
-	if err != nil {
+	if errors.Is(err, errManyYubiKeys) {
+		return errManyYubiKeys
+	} else if err != nil {
 		return fmt.Errorf("Failed to connect to the YubiKey: %w", err)
 	}
 	// Reset the card on exit so PIN and management key authentication do not

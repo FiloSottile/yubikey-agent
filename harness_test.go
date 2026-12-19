@@ -90,7 +90,14 @@ const cancel = "\x00cancel"
 // newEnv creates a test harness with a freshly reset, plugged-in fake YubiKey.
 func newEnv(t *testing.T, fw *fakeyk.Firmware) *env {
 	t.Helper()
-	e := &env{t: t, card: fakeyk.NewTest(t, fw, testSerial), version: fw.Version(), fips: fw.FIPS(), serial: testSerial}
+	return newEnvSerial(t, fw, testSerial)
+}
+
+// newEnvSerial is like newEnv, but assigns the given serial number to the fake
+// YubiKey.
+func newEnvSerial(t *testing.T, fw *fakeyk.Firmware, serial uint32) *env {
+	t.Helper()
+	e := &env{t: t, card: fakeyk.NewTest(t, fw, serial), version: fw.Version(), fips: fw.FIPS(), serial: serial}
 	log.SetOutput(io.MultiWriter(t.Output(), logWriter{e}))
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	e.agent = &Agent{

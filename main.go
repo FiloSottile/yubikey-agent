@@ -138,15 +138,28 @@ type Agent struct {
 	notify func(message string)
 
 	mu sync.Mutex // serializes SSH client requests
-	// yk is a shared connection kept open between requests so the card stays
-	// powered and PIN verification persists. Transactions are held only for
-	// the duration of each request via begin/End.
-	yk     *piv.YubiKey
+	// cards holds open shared connections to connected YubiKeys, keyed by PC/SC
+	// reader name. Keeping connections open between requests keeps the cards
+	// powered so PIN verification persists; transactions are held only for the
+	// duration of each request via begin/End.
+	cards map[string]*card
+	// owners maps marshaled SSH public keys from the most recent List to the
+	// card that served them. It is only a hint for unlock to try that card
+	// first; unlock still verifies the key on the card and falls back to
+	// scanning all readers if needed.
+	owners map[string]*card
+	// wrongPIN tracks YubiKeys (by serial number) whose last PIN attempt was
+	// rejected, until a valid PIN is verified. Persisting it across requests
+	// and reconnects tells pinentry to prompt interactively instead of silently
+	// resubmitting a stale keyring PIN.
+	wrongPIN map[uint32]bool
+}
+
+// card represents a PC/SC reader and its open YubiKey connection, if any.
+type card struct {
+	reader string
+	yk     *piv.YubiKey // nil if not connected
 	serial uint32
-	// wrongPIN is set after a rejected PIN until a valid PIN is verified.
-	// Persisting it across requests tells pinentry to prompt interactively
-	// instead of silently resubmitting a stale keyring PIN.
-	wrongPIN bool
 }
 
 var _ agent.ExtendedAgent = &Agent{}
@@ -158,22 +171,59 @@ func (a *Agent) serveConn(c net.Conn) {
 	}
 }
 
-// begin opens or reconnects to the YubiKey as needed, starts a transaction,
-// and returns the current PIN status. Callers must call a.yk.End and avoid
-// blocking on user input (other than card touch) while holding the transaction.
-func (a *Agent) begin() (piv.PINStatus, error) {
-	if a.yk != nil {
-		st, err := beginYK(a.yk)
+// errNoYubiKey is returned when no smart card readers are present.
+var errNoYubiKey = errors.New("no YubiKey detected")
+
+// errUnreachable wraps errors opening or starting a transaction on a reader.
+// unlock treats it as a non-fatal per-reader error and tries remaining readers.
+var errUnreachable = errors.New("could not reach YubiKey")
+
+// refresh queries PC/SC for current readers, closing and removing any cached
+// connections whose readers have disappeared. Newly seen readers are returned
+// with a nil yk until begin connects to them (and may turn out not to hold a
+// YubiKey).
+func (a *Agent) refresh() ([]*card, error) {
+	readers, err := a.client.Cards()
+	if err != nil {
+		return nil, err
+	}
+	for reader, c := range a.cards {
+		if !slices.Contains(readers, reader) {
+			c.yk.Close()
+			c.yk = nil
+			delete(a.cards, reader)
+		}
+	}
+	var cards []*card
+	for _, reader := range readers {
+		c := a.cards[reader]
+		if c == nil {
+			c = &card{reader: reader}
+		}
+		cards = append(cards, c)
+	}
+	return cards, nil
+}
+
+// begin ensures c has an open YubiKey connection, starts a PIV transaction,
+// and returns the current PIN status. On success, c is registered in a.cards
+// and the caller must call c.yk.End, avoiding any user prompts (other than
+// card touch) while holding the transaction.
+//
+// Connection failures on unopened readers are not logged because unused
+// internal smart card readers fail on every request.
+func (a *Agent) begin(c *card) (piv.PINStatus, error) {
+	if c.yk != nil {
+		st, err := beginYK(c.yk)
 		if err == nil {
 			return st, nil
 		}
-		log.Printf("Reconnecting to the YubiKey: %v", err)
-		a.yk.Close()
-		a.yk = nil
-	} else {
-		log.Println("Connecting to the YubiKey...")
+		log.Printf("Reconnecting to YubiKey #%d: %v", c.serial, err)
+		c.yk.Close()
+		c.yk = nil
+		delete(a.cards, c.reader)
 	}
-	yk, err := openYK(&a.client, piv.Shared)
+	yk, err := a.client.OpenShared(c.reader)
 	if err != nil {
 		return piv.PINStatus{}, err
 	}
@@ -184,14 +234,20 @@ func (a *Agent) begin() (piv.PINStatus, error) {
 	}
 	// Cache the serial number locally because requesting it on older firmwares
 	// requires switching application, which drops the PIN cache.
-	if a.serial, err = yk.Serial(); err == nil {
+	serial, err := yk.Serial()
+	if err == nil {
 		st, err = yk.PINStatus()
 	}
 	if err != nil {
 		yk.Close()
 		return piv.PINStatus{}, err
 	}
-	a.yk = yk
+	log.Printf("Connected to YubiKey #%d.", serial)
+	c.yk, c.serial = yk, serial
+	if a.cards == nil {
+		a.cards = make(map[string]*card)
+	}
+	a.cards[c.reader] = c
 	return st, nil
 }
 
@@ -215,10 +271,14 @@ func beginYK(yk *piv.YubiKey) (piv.PINStatus, error) {
 	return st, nil
 }
 
-// errNoYubiKey is returned when no smart card readers are present.
-var errNoYubiKey = errors.New("no YubiKey detected")
+var errManyYubiKeys = errors.New("‼️  More than one YubiKey is plugged in\n" +
+	"\n" +
+	"Setup only works with one at a time.")
 
-func openYK(client *piv.Client, mode piv.ShareMode) (yk *piv.YubiKey, err error) {
+// openYK opens the single connected YubiKey (used by setup). Readers that fail
+// to open (such as unused internal smart card readers) are skipped; if more
+// than one YubiKey opens, openYK closes them and returns errManyYubiKeys.
+func openYK(client *piv.Client, mode piv.ShareMode) (*piv.YubiKey, error) {
 	cards, err := client.Cards()
 	if err != nil {
 		return nil, err
@@ -226,48 +286,59 @@ func openYK(client *piv.Client, mode piv.ShareMode) (yk *piv.YubiKey, err error)
 	if len(cards) == 0 {
 		return nil, errNoYubiKey
 	}
-	// TODO: support multiple YubiKeys. For now, select the first one that opens
-	// successfully, to skip any internal unused smart card readers.
+	var yk *piv.YubiKey
 	for _, card := range cards {
+		var next *piv.YubiKey
 		if mode == piv.Shared {
-			yk, err = client.OpenShared(card)
+			next, err = client.OpenShared(card)
 		} else {
-			yk, err = client.Open(card)
+			next, err = client.Open(card)
 		}
-		if err == nil {
-			return
+		if err != nil {
+			continue
 		}
+		if yk != nil {
+			next.Close()
+			yk.Close()
+			return nil, errManyYubiKeys
+		}
+		yk = next
 	}
-	return
+	if yk == nil {
+		return nil, err
+	}
+	return yk, nil
 }
 
 func (a *Agent) Close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.yk != nil {
-		log.Println("Received HUP, dropping YubiKey connection...")
+	var err error
+	for _, c := range a.cards {
+		log.Printf("Received HUP, dropping the connection to YubiKey #%d...", c.serial)
 		// Reset the card so YubiKey 5 clears PIN verification instead of
 		// keeping it cached for the next connection.
-		err := a.yk.CloseWith(piv.ResetCard)
-		a.yk = nil
-		return err
+		err = cmp.Or(err, c.yk.CloseWith(piv.ResetCard))
 	}
-	return nil
+	a.cards, a.owners = nil, nil
+	return err
 }
 
-func (a *Agent) getPIN(retries int, wrong bool) (string, error) {
+func (a *Agent) getPIN(c *card, retries int) (string, error) {
 	if a.prompt != nil {
-		return a.prompt(a.serial, retries, wrong)
+		return a.prompt(c.serial, retries, a.wrongPIN[c.serial])
 	}
-	return getPIN(a.serial, retries, wrong)
+	return getPIN(c.serial, retries, a.wrongPIN[c.serial])
 }
 
-// List returns the SSH public keys stored on the YubiKey.
+// List returns the SSH public keys from all connected YubiKeys, ordered by
+// serial number and then by [cardKeys] order within each YubiKey.
 //
-// If no YubiKey is plugged in or the YubiKey has not been set up, List returns
-// an empty list rather than an error, because some SSH clients abort
-// authentication entirely when an agent fails to list keys. PC/SC and card
-// errors are still returned so real failures remain visible.
+// If no YubiKey is plugged in or none has usable keys, List returns an empty
+// list rather than an error, because some SSH clients abort authentication
+// entirely when an agent fails to list keys. PC/SC and card errors are returned
+// only when no connected YubiKey could be listed, so a single failing or empty
+// reader does not hide working YubiKeys.
 func (a *Agent) List() ([]*agent.Key, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -280,37 +351,75 @@ func (a *Agent) List() ([]*agent.Key, error) {
 		out = append(out, &agent.Key{
 			Format:  k.public.Type(),
 			Blob:    k.public.Marshal(),
-			Comment: fmt.Sprintf("YubiKey #%d PIV Slot %v", a.serial, k.slot),
+			Comment: fmt.Sprintf("YubiKey #%d PIV Slot %v", k.card.serial, k.slot),
 		})
 	}
 	return out, nil
 }
 
-// list returns the YubiKey's usable keys in [cardKeys] order, or nil if no
-// YubiKey or usable key is found. When explain is true, it logs why no keys
-// are available.
+// list collects usable keys from all connected YubiKeys, sorted by serial
+// number (preserving [cardKeys] order within each YubiKey), and updates
+// a.owners. When explain is true, it logs why a YubiKey has no usable keys.
+//
+// Errors on individual readers are ignored as long as at least one YubiKey is
+// listed successfully, so an empty or failing reader does not hide other keys.
 func (a *Agent) list(explain bool) ([]*cardKey, error) {
-	if _, err := a.begin(); errors.Is(err, errNoYubiKey) {
+	cards, err := a.refresh()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errUnreachable, err)
+	}
+	if len(cards) == 0 {
 		if explain {
 			log.Println("No YubiKey detected.")
 		}
 		return nil, nil
-	} else if err != nil {
-		return nil, fmt.Errorf("could not reach YubiKey: %w", err)
 	}
-	defer a.yk.End()
+	var keys []*cardKey
+	var failed error
+	listed := false
+	for _, c := range cards {
+		ks, err := a.listCard(c, explain)
+		if err != nil {
+			failed = cmp.Or(failed, err)
+			continue
+		}
+		listed = true
+		keys = append(keys, ks...)
+	}
+	if !listed {
+		return nil, failed
+	}
+	slices.SortStableFunc(keys, func(a, b *cardKey) int { return cmp.Compare(a.card.serial, b.card.serial) })
+	a.owners = make(map[string]*card)
+	for _, k := range keys {
+		a.owners[string(k.public.Marshal())] = k.card
+	}
+	return keys, nil
+}
 
-	keys, err := cardKeys(a.yk)
+// listCard returns the usable keys on c in [cardKeys] order, logging the
+// reason when none are found and explain is true.
+func (a *Agent) listCard(c *card, explain bool) ([]*cardKey, error) {
+	if _, err := a.begin(c); err != nil {
+		return nil, fmt.Errorf("%w: %w", errUnreachable, err)
+	}
+	defer c.yk.End()
+
+	keys, err := cardKeys(c.yk)
 	if err != nil {
+		log.Printf("Failed to list the keys of YubiKey #%d: %v", c.serial, err)
 		return nil, err
+	}
+	for _, k := range keys {
+		k.card = c
 	}
 	if len(keys) > 0 || !explain {
 		return keys, nil
 	}
-	if _, err := a.yk.Certificate(piv.SlotAuthentication); !errors.Is(err, piv.ErrNotFound) {
+	if _, err := c.yk.Certificate(piv.SlotAuthentication); !errors.Is(err, piv.ErrNotFound) {
 		return nil, nil
 	}
-	switch hasKey, certain, _ := a.yk.HasKey(piv.SlotAuthentication); {
+	switch hasKey, certain, _ := c.yk.HasKey(piv.SlotAuthentication); {
 	case hasKey:
 		log.Println("Slot 9a of the YubiKey has a key with no certificate, so yubikey-agent can't use it.")
 	case certain:
@@ -322,6 +431,7 @@ func (a *Agent) list(explain bool) ([]*cardKey, error) {
 }
 
 type cardKey struct {
+	card   *card // populated by listCard; nil in setup
 	slot   piv.Slot
 	cert   *x509.Certificate
 	public ssh.PublicKey
@@ -418,8 +528,8 @@ func keyRank(k *cardKey) int {
 	return r
 }
 
-// Signers returns a signer for each key on the YubiKey, delegating signing
-// back through the Agent.
+// Signers returns a signer for each key on the connected YubiKeys, delegating
+// signing back through the Agent.
 func (a *Agent) Signers() ([]ssh.Signer, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -463,10 +573,10 @@ func (s *signer) SignWithAlgorithm(_ io.Reader, data []byte, algorithm string) (
 
 var errNoMatch = errors.New("no private keys match the requested public key")
 
-// lookup resolves key to a card signer and its PIN policy within an active
+// lookup resolves key to a signer on yk and its PIN policy within an active
 // transaction.
-func (a *Agent) lookup(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, error) {
-	keys, err := cardKeys(a.yk)
+func lookup(yk *piv.YubiKey, key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, error) {
+	keys, err := cardKeys(yk)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -476,17 +586,17 @@ func (a *Agent) lookup(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, e
 		return nil, 0, errNoMatch
 	}
 	k := keys[i]
-	policy, err := a.yk.PINPolicy(k.slot)
+	policy, err := yk.PINPolicy(k.slot)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get the PIN policy: %w", err)
 	}
-	priv, err := a.yk.PrivateKey(k.slot, k.cert.PublicKey)
+	priv, err := yk.PrivateKey(k.slot, k.cert.PublicKey)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to prepare private key: %w", err)
 	}
 	if k.hybrid {
 		return &hybridSigner{
-			yk: a.yk, slot: k.slot, cert: k.cert, policy: policy,
+			yk: yk, slot: k.slot, cert: k.cert, policy: policy,
 			public: k.public, priv: priv.(crypto.Signer),
 		}, policy, nil
 	}
@@ -497,21 +607,61 @@ func (a *Agent) lookup(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, e
 	return s.(ssh.AlgorithmSigner), policy, nil
 }
 
-// unlock begins a transaction, resolves key, and verifies the PIN if required.
-// On success, the caller holds the transaction and must call a.yk.End.
+// unlock locates the YubiKey holding key, starts a transaction on it, and
+// verifies its PIN if required. On success, the caller holds the transaction
+// and must call End on the returned card's yk.
+//
+// It tries the card from a.owners first to avoid scanning every reader on the
+// common path, then falls back to all current readers in case the YubiKey was
+// plugged in since the last List or moved to another reader.
+func (a *Agent) unlock(key ssh.PublicKey) (*card, ssh.AlgorithmSigner, piv.PINPolicy, error) {
+	// Per-reader failures where key might still live on another reader.
+	skip := func(err error) bool {
+		return errors.Is(err, errNoMatch) || errors.Is(err, errUnreachable)
+	}
+	hint := a.owners[string(key.Marshal())]
+	if hint != nil {
+		s, policy, err := a.unlockCard(hint, key)
+		if !skip(err) {
+			return hint, s, policy, err
+		}
+	}
+	cards, err := a.refresh()
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("%w: %w", errUnreachable, err)
+	}
+	if len(cards) == 0 {
+		return nil, nil, 0, fmt.Errorf("%w: %w", errUnreachable, errNoYubiKey)
+	}
+	for _, c := range cards {
+		if hint != nil && c.reader == hint.reader {
+			continue
+		}
+		s, policy, err := a.unlockCard(c, key)
+		if !skip(err) {
+			return c, s, policy, err
+		}
+	}
+	return nil, nil, 0, errNoMatch
+}
+
+// unlockCard begins a transaction on c, resolves key, and verifies the PIN if
+// required. On success, the caller holds the transaction and must call c.yk.End.
+// Initial connection errors wrap errUnreachable and missing keys return
+// errNoMatch so unlock knows to try other readers.
 //
 // Wrong PINs are retried within the same call until verification succeeds,
 // the user cancels, the PIN becomes blocked, or the same wrong PIN is repeated.
-func (a *Agent) unlock(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, error) {
+func (a *Agent) unlockCard(c *card, key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, error) {
+	st, err := a.begin(c)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%w: %w", errUnreachable, err)
+	}
 	var rejected []string
 	for {
-		st, err := a.begin()
+		s, policy, err := lookup(c.yk, key)
 		if err != nil {
-			return nil, 0, fmt.Errorf("could not reach YubiKey: %w", err)
-		}
-		s, policy, err := a.lookup(key)
-		if err != nil {
-			a.yk.End()
+			c.yk.End()
 			return nil, 0, err
 		}
 
@@ -521,15 +671,15 @@ func (a *Agent) unlock(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, e
 			return s, policy, nil
 		}
 
-		retries := pinRetries(a.yk, st)
+		retries := pinRetries(c.yk, st)
 
 		// Release the transaction while waiting for user input so other
 		// processes can use the YubiKey.
-		a.yk.End()
+		c.yk.End()
 		if retries == 0 {
 			return nil, 0, a.pinBlocked()
 		}
-		pin, err := a.getPIN(retries, a.wrongPIN)
+		pin, err := a.getPIN(c, retries)
 		if err != nil {
 			return nil, 0, fmt.Errorf("pin prompt: %v", err)
 		}
@@ -541,32 +691,39 @@ func (a *Agent) unlock(key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, e
 			return nil, 0, errors.New("the PIN prompt gave the same wrong PIN again")
 		}
 
-		if _, err := a.begin(); err != nil {
+		if _, err := a.begin(c); err != nil {
 			return nil, 0, fmt.Errorf("could not reach YubiKey: %w", err)
 		}
 		// Re-lookup after re-acquiring the transaction in case card state
 		// changed during the prompt. Send VerifyPIN last, immediately before
 		// signing, as required by YubiKey 4 for PINPolicyAlways.
-		if s, policy, err = a.lookup(key); err != nil {
-			a.yk.End()
+		if s, policy, err = lookup(c.yk, key); err != nil {
+			c.yk.End()
 			return nil, 0, err
 		}
-		err = a.yk.VerifyPIN(pin)
+		err = c.yk.VerifyPIN(pin)
 		if err == nil {
-			a.wrongPIN = false
+			delete(a.wrongPIN, c.serial)
 			return s, policy, nil
 		}
-		a.yk.End()
+		c.yk.End()
 		var wrong piv.AuthErr
 		if !errors.As(err, &wrong) {
 			return nil, 0, err
 		}
-		a.wrongPIN = true
+		if a.wrongPIN == nil {
+			a.wrongPIN = make(map[uint32]bool)
+		}
+		a.wrongPIN[c.serial] = true
 		if wrong.Retries == 0 {
 			return nil, 0, a.pinBlocked()
 		}
 		log.Printf("Wrong PIN for the YubiKey, %d tries left.", wrong.Retries)
 		rejected = append(rejected, pin)
+
+		if st, err = a.begin(c); err != nil {
+			return nil, 0, fmt.Errorf("could not reach YubiKey: %w", err)
+		}
 	}
 }
 
@@ -604,11 +761,11 @@ func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	s, policy, err := a.unlock(key)
+	c, s, policy, err := a.unlock(key)
 	if err != nil {
 		return nil, err
 	}
-	defer a.yk.End()
+	defer c.yk.End()
 
 	alg := key.Type()
 	switch {
@@ -616,6 +773,10 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		alg = ssh.KeyAlgoRSASHA256
 	case alg == ssh.KeyAlgoRSA && flags&agent.SignatureFlagRsaSha512 != 0:
 		alg = ssh.KeyAlgoRSASHA512
+	}
+	waiting := "Waiting for YubiKey touch..."
+	if len(a.cards) > 1 {
+		waiting = fmt.Sprintf("Waiting for a touch on YubiKey #%d...", c.serial)
 	}
 	sign := func() (*ssh.Signature, error) {
 		// Notify the user if signing blocks long enough to indicate a touch prompt.
@@ -629,7 +790,7 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 				timer.Stop()
 				return
 			}
-			a.showNotification("Waiting for YubiKey touch...")
+			a.showNotification(waiting)
 		}()
 		return s.SignWithAlgorithm(rand.Reader, data, alg)
 	}
@@ -637,19 +798,19 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	// YubiKey Bio uses biometric verification instead of a PIN; for
 	// PINPolicyMatchOnce, verify on demand if signing returns ErrSecurityStatus.
 	if policy == piv.PINPolicyMatchAlways {
-		if err := a.yk.VerifyBiometrics(); err != nil {
+		if err := c.yk.VerifyBiometrics(); err != nil {
 			return nil, err
 		}
 	}
 	sig, err := sign()
 	if policy == piv.PINPolicyMatchOnce && errors.Is(err, piv.ErrSecurityStatus) {
-		if err := a.yk.VerifyBiometrics(); err != nil {
+		if err := c.yk.VerifyBiometrics(); err != nil {
 			return nil, err
 		}
 		sig, err = sign()
 	}
 	if errors.Is(err, piv.ErrSecurityStatus) {
-		if st, serr := a.yk.PINStatus(); serr == nil && st.Verified {
+		if st, serr := c.yk.PINStatus(); serr == nil && st.Verified {
 			return nil, fmt.Errorf("the YubiKey was not touched in time: %w", err)
 		}
 	}
