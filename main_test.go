@@ -48,75 +48,75 @@ func sameKeys(listed []*agent.Key, keys []ssh.PublicKey) bool {
 
 // TestList verifies that the agent lists the public keys created by setup with
 // the YubiKey's serial number in each key comment.
-func TestList(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		keys := e.setup("hunter22")
-		listed := e.keys()
-		if !sameKeys(listed, keys) {
-			t.Errorf("the agent lists %v, and setup printed %v", listed, keys)
+func TestList(t *testing.T) { eachFirmware(t, testList) }
+
+func testList(t *testing.T, e *env) {
+	keys := e.setup("hunter22")
+	listed := e.keys()
+	if !sameKeys(listed, keys) {
+		t.Errorf("the agent lists %v, and setup printed %v", listed, keys)
+	}
+	for _, k := range listed {
+		if !strings.Contains(k.Comment, fmt.Sprintf("#%d", e.serial)) {
+			t.Errorf("the comment %q doesn't have the serial number of the YubiKey", k.Comment)
 		}
-		for _, k := range listed {
-			if !strings.Contains(k.Comment, fmt.Sprintf("#%d", testSerial)) {
-				t.Errorf("the comment %q doesn't have the serial number of the YubiKey", k.Comment)
-			}
-		}
-	})
+	}
 }
 
 // TestListNotSetUp verifies that List returns an empty list (not an error) for
 // an unconfigured or freshly reset YubiKey, since some SSH clients abort
 // authentication if an agent fails to list keys.
-func TestListNotSetUp(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		if keys := e.keys(); len(keys) != 0 {
-			t.Errorf("the agent lists %d keys, want none", len(keys))
-		}
-		e.agent.Close()
+func TestListNotSetUp(t *testing.T) { eachFirmware(t, testListNotSetUp) }
 
-		// A freshly reset YubiKey should also list no keys.
-		e.setup("hunter22")
-		if err := e.runReset("delete"); err != nil {
-			t.Fatalf("reset: %v", err)
-		}
-		if keys := e.keys(); len(keys) != 0 {
-			t.Errorf("after a reset the agent lists %d keys, want none", len(keys))
-		}
-	})
+func testListNotSetUp(t *testing.T, e *env) {
+	if keys := e.keys(); len(keys) != 0 {
+		t.Errorf("the agent lists %d keys, want none", len(keys))
+	}
+	e.agent.Close()
+
+	// A freshly reset YubiKey should also list no keys.
+	e.setup("hunter22")
+	if err := e.runReset("delete"); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if keys := e.keys(); len(keys) != 0 {
+		t.Errorf("after a reset the agent lists %d keys, want none", len(keys))
+	}
 }
 
 // TestListNoCertificate verifies that List returns an empty list when slot 9a
 // contains a key without a certificate.
-func TestListNoCertificate(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		e.otherProgramKey()
-		if keys := e.keys(); len(keys) != 0 {
-			t.Errorf("the agent lists %d keys, want none", len(keys))
-		}
-	})
+func TestListNoCertificate(t *testing.T) { eachFirmware(t, testListNoCertificate) }
+
+func testListNoCertificate(t *testing.T, e *env) {
+	e.otherProgramKey()
+	if keys := e.keys(); len(keys) != 0 {
+		t.Errorf("the agent lists %d keys, want none", len(keys))
+	}
 }
 
 // TestLogNoKey verifies that List logs -setup guidance for an empty slot 9a,
 // but avoids suggesting -setup when slot 9a holds a key without a certificate.
-func TestLogNoKey(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		e.keys()
-		if logged := e.logged(); !strings.Contains(logged, "-setup") {
-			t.Errorf("the log doesn't point an unconfigured YubiKey to -setup:\n%s", logged)
-		}
-		e.agent.Close()
+func TestLogNoKey(t *testing.T) { eachFirmware(t, testLogNoKey) }
 
-		e.otherProgramKey()
-		before := len(e.logged())
-		e.keys()
-		logged := e.logged()[before:]
-		if !strings.Contains(logged, "no certificate") {
-			t.Errorf("the log doesn't say that the key has no certificate:\n%s", logged)
-		}
-		// Firmware < 5.3 lacks GET METADATA and cannot distinguish an empty slot.
-		if e.metadata() && strings.Contains(logged, "-setup") {
-			t.Errorf("the log points a YubiKey that has a key to -setup:\n%s", logged)
-		}
-	})
+func testLogNoKey(t *testing.T, e *env) {
+	e.keys()
+	if logged := e.logged(); !strings.Contains(logged, "-setup") {
+		t.Errorf("the log doesn't point an unconfigured YubiKey to -setup:\n%s", logged)
+	}
+	e.agent.Close()
+
+	e.otherProgramKey()
+	before := len(e.logged())
+	e.keys()
+	logged := e.logged()[before:]
+	if !strings.Contains(logged, "no certificate") {
+		t.Errorf("the log doesn't say that the key has no certificate:\n%s", logged)
+	}
+	// Firmware < 5.3 lacks GET METADATA and cannot distinguish an empty slot.
+	if e.metadata() && strings.Contains(logged, "-setup") {
+		t.Errorf("the log points a YubiKey that has a key to -setup:\n%s", logged)
+	}
 }
 
 // TestListNoYubiKey verifies that List returns an empty list (not an error)
@@ -140,41 +140,41 @@ func (brokenBackend) Readers() ([]string, error) {
 
 // TestListBroken verifies that List returns an error when PC/SC fails rather
 // than silently returning an empty list.
-func TestListBroken(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		e.agent.client.Backend = brokenBackend{}
-		if keys, err := e.connect().List(); err == nil {
-			t.Errorf("the agent lists %d keys, want a failure", len(keys))
-		}
-	})
+func TestListBroken(t *testing.T) { eachFirmware(t, testListBroken) }
+
+func testListBroken(t *testing.T, e *env) {
+	e.agent.client.Backend = brokenBackend{}
+	if keys, err := e.connect().List(); err == nil {
+		t.Errorf("the agent lists %d keys, want a failure", len(keys))
+	}
 }
 
 // TestSign verifies that signing prompts for the PIN once, requires a touch
 // per signature, and rejects unknown keys without requesting a touch.
-func TestSign(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
-		for i := 1; i <= 3; i++ {
-			if err := e.sign(key); err != nil {
-				t.Fatalf("signature %d: %v", i, err)
-			}
-			if got := e.prompts(); !slices.Equal(got, []int{3}) {
-				t.Errorf("after signature %d, the PIN prompts were %v, want one with 3 tries left", i, got)
-			}
-			if got := e.card.Touches(); got != i {
-				t.Errorf("after signature %d, the YubiKey was touched %d times", i, got)
-			}
+func TestSign(t *testing.T) { eachFirmware(t, testSign) }
+
+func testSign(t *testing.T, e *env) {
+	key := e.setup("hunter22")[0]
+	for i := 1; i <= 3; i++ {
+		if err := e.sign(key); err != nil {
+			t.Fatalf("signature %d: %v", i, err)
 		}
-		if err := e.sign(otherKey(t)); err == nil {
-			t.Error("the agent signed with a key that is not on the YubiKey")
+		if got := e.prompts(); !slices.Equal(got, []int{3}) {
+			t.Errorf("after signature %d, the PIN prompts were %v, want one with 3 tries left", i, got)
 		}
-		if got := e.card.Touches(); got != 3 {
-			t.Errorf("a request for another key took a touch")
+		if got := e.touches(); got != i*e.touchesPerSignature() {
+			t.Errorf("after signature %d, the YubiKey was touched %d times", i, got)
 		}
-		if got := e.notifications(); len(got) != 0 {
-			t.Errorf("the user got notifications for signatures that didn't wait: %q", got)
-		}
-	})
+	}
+	if err := e.sign(otherKey(t)); err == nil {
+		t.Error("the agent signed with a key that is not on the YubiKey")
+	}
+	if got := e.touches(); got != 3*e.touchesPerSignature() {
+		t.Errorf("a request for another key took a touch")
+	}
+	if got := e.notifications(); len(got) != 0 {
+		t.Errorf("the user got notifications for signatures that didn't wait: %q", got)
+	}
 }
 
 // TestSignNoYubiKey verifies that signing fails while the YubiKey is unplugged
@@ -195,178 +195,178 @@ func TestSignNoYubiKey(t *testing.T) {
 
 // TestLogin verifies end-to-end SSH authentication against a test server using
 // the agent.
-func TestLogin(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		keys := e.setup("hunter22")
-		if err := e.login(otherKey(t)); err == nil {
-			t.Error("the client logged in to a server that doesn't know the key")
-		}
-		if got := e.card.Touches(); got != 0 {
-			t.Errorf("the YubiKey was touched %d times for a server that doesn't know the key", got)
-		}
-		if err := e.login(loginKey(keys)); err != nil {
-			t.Fatalf("login: %v", err)
-		}
-		if got := e.card.Touches(); got != 1 {
-			t.Errorf("the YubiKey was touched %d times for one login", got)
-		}
-	})
+func TestLogin(t *testing.T) { eachFirmware(t, testLogin) }
+
+func testLogin(t *testing.T, e *env) {
+	keys := e.setup("hunter22")
+	if err := e.login(otherKey(t)); err == nil {
+		t.Error("the client logged in to a server that doesn't know the key")
+	}
+	if got := e.touches(); got != 0 {
+		t.Errorf("the YubiKey was touched %d times for a server that doesn't know the key", got)
+	}
+	if err := e.login(loginKey(keys)); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	if got := e.touches(); got != e.touchesPerSignature() {
+		t.Errorf("the YubiKey was touched %d times for one login", got)
+	}
 }
 
 // TestWrongPIN verifies that entering a wrong PIN decrements the reported
 // retry count and that a subsequent valid PIN succeeds.
-func TestWrongPIN(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
-		e.answer("hunter33")
-		// Allow either retrying within the same Sign call or failing and
-		// succeeding on the next Sign call.
+func TestWrongPIN(t *testing.T) { eachFirmware(t, testWrongPIN) }
+
+func testWrongPIN(t *testing.T, e *env) {
+	key := e.setup("hunter22")[0]
+	e.answer("hunter33")
+	// Allow either retrying within the same Sign call or failing and
+	// succeeding on the next Sign call.
+	if err := e.sign(key); err != nil {
+		t.Logf("signature with a wrong PIN: %v", err)
 		if err := e.sign(key); err != nil {
-			t.Logf("signature with a wrong PIN: %v", err)
-			if err := e.sign(key); err != nil {
-				t.Fatalf("signature after a wrong PIN: %v", err)
-			}
+			t.Fatalf("signature after a wrong PIN: %v", err)
 		}
-		if got := e.prompts(); !slices.Equal(got, []int{3, 2}) {
-			t.Errorf("the PIN prompts had %v tries left, want 3 and then 2", got)
-		}
-	})
+	}
+	if got := e.prompts(); !slices.Equal(got, []int{3, 2}) {
+		t.Errorf("the PIN prompts had %v tries left, want 3 and then 2", got)
+	}
 }
 
 // TestRetryPIN verifies that wrong PINs are retried within the same Sign call,
 // indicating the failure and remaining tries without requesting a touch.
-func TestRetryPIN(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
-		e.answer("hunter33", "hunter44")
-		if err := e.sign(key); err != nil {
-			t.Fatalf("signature with two wrong PINs and then the right one: %v", err)
-		}
-		if got := e.prompts(); !slices.Equal(got, []int{3, 2, 1}) {
-			t.Errorf("the PIN prompts had %v tries left, want 3, 2 and 1", got)
-		}
-		if got := e.card.Touches(); got != 1 {
-			t.Errorf("the YubiKey was touched %d times for one signature", got)
-		}
-		// Verify retries reset to 3 after the successful PIN entry.
-		e.agent.Close()
-		if err := e.sign(key); err != nil {
-			t.Fatal(err)
-		}
-		if got := e.prompts(); !slices.Equal(got, []int{3, 2, 1, 3}) {
-			t.Errorf("the PIN prompts had %v tries left, want 3 after the right PIN", got)
-		}
-		if got := e.saidWrong(); !slices.Equal(got, []bool{false, true, true, false}) {
-			t.Errorf("the PIN prompts said \"wrong PIN\" %v, want only the two after a wrong PIN", got)
-		}
-	})
+func TestRetryPIN(t *testing.T) { eachFirmware(t, testRetryPIN) }
+
+func testRetryPIN(t *testing.T, e *env) {
+	key := e.setup("hunter22")[0]
+	e.answer("hunter33", "hunter44")
+	if err := e.sign(key); err != nil {
+		t.Fatalf("signature with two wrong PINs and then the right one: %v", err)
+	}
+	if got := e.prompts(); !slices.Equal(got, []int{3, 2, 1}) {
+		t.Errorf("the PIN prompts had %v tries left, want 3, 2 and 1", got)
+	}
+	if got := e.touches(); got != e.touchesPerSignature() {
+		t.Errorf("the YubiKey was touched %d times for one signature", got)
+	}
+	// Verify retries reset to 3 after the successful PIN entry.
+	e.agent.Close()
+	if err := e.sign(key); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.prompts(); !slices.Equal(got, []int{3, 2, 1, 3}) {
+		t.Errorf("the PIN prompts had %v tries left, want 3 after the right PIN", got)
+	}
+	if got := e.saidWrong(); !slices.Equal(got, []bool{false, true, true, false}) {
+		t.Errorf("the PIN prompts said \"wrong PIN\" %v, want only the two after a wrong PIN", got)
+	}
 }
 
 // TestSameWrongPIN verifies that repeating a wrong PIN fails immediately
 // without consuming another retry on the YubiKey.
-func TestSameWrongPIN(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
-		e.answer("hunter33", "hunter33")
-		if err := e.sign(key); err == nil {
-			t.Error("the agent signed with a wrong PIN")
-		}
-		if got := e.card.Touches(); got != 0 {
-			t.Errorf("the YubiKey was touched %d times without the PIN", got)
-		}
-		if got := e.notifications(); len(got) != 1 || !strings.Contains(got[0], "same wrong PIN") {
-			t.Errorf("the notifications were %q, want one about the same wrong PIN", got)
-		}
-		if err := e.sign(key); err != nil {
-			t.Fatalf("signature after the same wrong PIN twice: %v", err)
-		}
-		if got := e.prompts(); !slices.Equal(got, []int{3, 2, 2}) {
-			t.Errorf("the PIN prompts had %v tries left, want 3, 2 and 2", got)
-		}
-	})
+func TestSameWrongPIN(t *testing.T) { eachFirmware(t, testSameWrongPIN) }
+
+func testSameWrongPIN(t *testing.T, e *env) {
+	key := e.setup("hunter22")[0]
+	e.answer("hunter33", "hunter33")
+	if err := e.sign(key); err == nil {
+		t.Error("the agent signed with a wrong PIN")
+	}
+	if got := e.touches(); got != 0 {
+		t.Errorf("the YubiKey was touched %d times without the PIN", got)
+	}
+	if got := e.notifications(); len(got) != 1 || !strings.Contains(got[0], "same wrong PIN") {
+		t.Errorf("the notifications were %q, want one about the same wrong PIN", got)
+	}
+	if err := e.sign(key); err != nil {
+		t.Fatalf("signature after the same wrong PIN twice: %v", err)
+	}
+	if got := e.prompts(); !slices.Equal(got, []int{3, 2, 2}) {
+		t.Errorf("the PIN prompts had %v tries left, want 3, 2 and 2", got)
+	}
 }
 
 // TestSavedWrongPIN verifies that a stale keyring PIN only consumes one retry
 // across repeated signing requests when the user cancels the retry prompt.
-func TestSavedWrongPIN(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
-		e.save("hunter33")
-		e.answer(cancel, cancel, cancel)
-		for range 3 {
-			if err := e.sign(key); err == nil {
-				t.Error("the agent signed with a wrong PIN")
-			}
+func TestSavedWrongPIN(t *testing.T) { eachFirmware(t, testSavedWrongPIN) }
+
+func testSavedWrongPIN(t *testing.T, e *env) {
+	key := e.setup("hunter22")[0]
+	e.save("hunter33")
+	e.answer(cancel, cancel, cancel)
+	for range 3 {
+		if err := e.sign(key); err == nil {
+			t.Error("the agent signed with a wrong PIN")
 		}
-		if err := e.sign(key); err != nil {
-			t.Fatalf("signature after three with a saved wrong PIN: %v", err)
-		}
-		if got := e.prompts(); !slices.Equal(got, []int{3, 2, 2, 2, 2}) {
-			t.Errorf("the PIN prompts had %v tries left, want 3 and then 2", got)
-		}
-	})
+	}
+	if err := e.sign(key); err != nil {
+		t.Fatalf("signature after three with a saved wrong PIN: %v", err)
+	}
+	if got := e.prompts(); !slices.Equal(got, []int{3, 2, 2, 2, 2}) {
+		t.Errorf("the PIN prompts had %v tries left, want 3 and then 2", got)
+	}
 }
 
 // TestBlockedPIN verifies that a blocked PIN notifies the user and suppresses
 // further PIN prompts.
-func TestBlockedPIN(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		keys := e.setup("hunter22")
-		key := keys[0]
-		e.answer("hunter31", "hunter32", "hunter33")
-		if err := e.sign(key); err == nil {
-			t.Error("the agent signed with three wrong PINs")
-		}
-		if got := e.prompts(); !slices.Equal(got, []int{3, 2, 1}) {
-			t.Errorf("the PIN prompts had %v tries left, want 3, 2 and 1", got)
-		}
-		blocked := func(what string, want int) {
-			t.Helper()
-			got := e.notifications()
-			if len(got) != want || !strings.Contains(got[len(got)-1], "blocked") {
-				t.Errorf("%s the notifications were %q, want %d and the last about the blocked PIN", what, got, want)
-			}
-		}
-		blocked("after the third wrong PIN", 1)
-		if !strings.Contains(e.logged(), "ykman piv access unblock-pin") {
-			t.Errorf("the log doesn't say how to unblock the PIN:\n%s", e.logged())
-		}
+func TestBlockedPIN(t *testing.T) { eachFirmware(t, testBlockedPIN) }
 
-		if err := e.sign(key); err == nil {
-			t.Error("the agent signed with a blocked PIN")
+func testBlockedPIN(t *testing.T, e *env) {
+	keys := e.setup("hunter22")
+	key := keys[0]
+	e.answer("hunter31", "hunter32", "hunter33")
+	if err := e.sign(key); err == nil {
+		t.Error("the agent signed with three wrong PINs")
+	}
+	if got := e.prompts(); !slices.Equal(got, []int{3, 2, 1}) {
+		t.Errorf("the PIN prompts had %v tries left, want 3, 2 and 1", got)
+	}
+	blocked := func(what string, want int) {
+		t.Helper()
+		got := e.notifications()
+		if len(got) != want || !strings.Contains(got[len(got)-1], "blocked") {
+			t.Errorf("%s the notifications were %q, want %d and the last about the blocked PIN", what, got, want)
 		}
-		blocked("for a signature with a blocked PIN", 2)
-		if got := e.prompts(); len(got) != 3 {
-			t.Errorf("the agent asked for a blocked PIN: prompts %v", got)
-		}
-		if got := e.card.Touches(); got != 0 {
-			t.Errorf("the YubiKey was touched %d times without the PIN", got)
-		}
-		if listed := e.keys(); !sameKeys(listed, keys) {
-			t.Errorf("with a blocked PIN the agent lists %v", listed)
-		}
-	})
+	}
+	blocked("after the third wrong PIN", 1)
+	if !strings.Contains(e.logged(), "ykman piv access unblock-pin") {
+		t.Errorf("the log doesn't say how to unblock the PIN:\n%s", e.logged())
+	}
+
+	if err := e.sign(key); err == nil {
+		t.Error("the agent signed with a blocked PIN")
+	}
+	blocked("for a signature with a blocked PIN", 2)
+	if got := e.prompts(); len(got) != 3 {
+		t.Errorf("the agent asked for a blocked PIN: prompts %v", got)
+	}
+	if got := e.touches(); got != 0 {
+		t.Errorf("the YubiKey was touched %d times without the PIN", got)
+	}
+	if listed := e.keys(); !sameKeys(listed, keys) {
+		t.Errorf("with a blocked PIN the agent lists %v", listed)
+	}
 }
 
 // TestCancelPIN verifies that cancelling the PIN prompt fails the signature
 // without requesting a touch or consuming a PIN retry.
-func TestCancelPIN(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
-		e.answer(cancel)
-		if err := e.sign(key); err == nil {
-			t.Error("the agent signed without the PIN")
-		}
-		if got := e.card.Touches(); got != 0 {
-			t.Errorf("the YubiKey was touched %d times without the PIN", got)
-		}
-		if err := e.sign(key); err != nil {
-			t.Fatalf("signature after a closed prompt: %v", err)
-		}
-		if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
-			t.Errorf("the PIN prompts had %v tries left, want 3 both times", got)
-		}
-	})
+func TestCancelPIN(t *testing.T) { eachFirmware(t, testCancelPIN) }
+
+func testCancelPIN(t *testing.T, e *env) {
+	key := e.setup("hunter22")[0]
+	e.answer(cancel)
+	if err := e.sign(key); err == nil {
+		t.Error("the agent signed without the PIN")
+	}
+	if got := e.touches(); got != 0 {
+		t.Errorf("the YubiKey was touched %d times without the PIN", got)
+	}
+	if err := e.sign(key); err != nil {
+		t.Fatalf("signature after a closed prompt: %v", err)
+	}
+	if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
+		t.Errorf("the PIN prompts had %v tries left, want 3 both times", got)
+	}
 }
 
 // TestUntouched verifies that a missed touch fails the signature without
@@ -455,122 +455,122 @@ func (c *staleConn) Transmit(req []byte) ([]byte, error) {
 
 // TestStaleConnection verifies that the agent reconnects when an existing
 // PC/SC connection fails.
-func TestStaleConnection(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		keys := e.setup("hunter22")
-		b := &staleBackend{Backend: e.agent.client.Backend}
-		e.agent.client.Backend = b
-		if err := e.sign(keys[0]); err != nil {
-			t.Fatal(err)
-		}
-		b.expire()
-		if listed := e.keys(); !sameKeys(listed, keys) {
-			t.Errorf("with a stale connection the agent lists %v, want %v", listed, keys)
-		}
-		b.expire()
-		if err := e.sign(keys[0]); err != nil {
-			t.Fatalf("signature with a stale connection: %v", err)
-		}
-	})
+func TestStaleConnection(t *testing.T) { eachFirmware(t, testStaleConnection) }
+
+func testStaleConnection(t *testing.T, e *env) {
+	keys := e.setup("hunter22")
+	b := &staleBackend{Backend: e.agent.client.Backend}
+	e.agent.client.Backend = b
+	if err := e.sign(keys[0]); err != nil {
+		t.Fatal(err)
+	}
+	b.expire()
+	if listed := e.keys(); !sameKeys(listed, keys) {
+		t.Errorf("with a stale connection the agent lists %v, want %v", listed, keys)
+	}
+	b.expire()
+	if err := e.sign(keys[0]); err != nil {
+		t.Fatalf("signature with a stale connection: %v", err)
+	}
 }
 
 // TestForget verifies that RemoveAll ("ssh-add -D") clears PIN verification so
 // the next signature prompts for the PIN again.
-func TestForget(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
-		if err := e.sign(key); err != nil {
-			t.Fatal(err)
-		}
-		if err := e.connect().RemoveAll(); err != nil {
-			t.Fatalf("ssh-add -D: %v", err)
-		}
-		if err := e.sign(key); err != nil {
-			t.Fatalf("signature after ssh-add -D: %v", err)
-		}
-		if got := e.prompts(); len(got) != 2 {
-			t.Errorf("the user was asked for the PIN %d times, want once before and once after", len(got))
-		}
-	})
+func TestForget(t *testing.T) { eachFirmware(t, testForget) }
+
+func testForget(t *testing.T, e *env) {
+	key := e.setup("hunter22")[0]
+	if err := e.sign(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.connect().RemoveAll(); err != nil {
+		t.Fatalf("ssh-add -D: %v", err)
+	}
+	if err := e.sign(key); err != nil {
+		t.Fatalf("signature after ssh-add -D: %v", err)
+	}
+	if got := e.prompts(); len(got) != 2 {
+		t.Errorf("the user was asked for the PIN %d times, want once before and once after", len(got))
+	}
 }
 
 // TestConcurrent verifies that concurrent clients are handled safely and only
 // trigger a single PIN prompt.
-func TestConcurrent(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		keys := e.setup("hunter22")
-		key := keys[0]
-		var wg sync.WaitGroup
-		for range 8 {
-			wg.Go(func() {
-				if !sameKeys(e.keys(), keys) {
-					t.Error("a client got another list of keys")
-				}
-				if err := e.sign(key); err != nil {
-					t.Errorf("signature: %v", err)
-				}
-			})
-		}
-		wg.Wait()
-		if got := e.prompts(); len(got) != 1 {
-			t.Errorf("the user was asked for the PIN %d times, want once", len(got))
-		}
-		if got := e.card.Touches(); got != 8 {
-			t.Errorf("the YubiKey was touched %d times for 8 signatures", got)
-		}
-	})
+func TestConcurrent(t *testing.T) { eachFirmware(t, testConcurrent) }
+
+func testConcurrent(t *testing.T, e *env) {
+	keys := e.setup("hunter22")
+	key := keys[0]
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if !sameKeys(e.keys(), keys) {
+				t.Error("a client got another list of keys")
+			}
+			if err := e.sign(key); err != nil {
+				t.Errorf("signature: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if got := e.prompts(); len(got) != 1 {
+		t.Errorf("the user was asked for the PIN %d times, want once", len(got))
+	}
+	if got := e.touches(); got != 8*e.touchesPerSignature() {
+		t.Errorf("the YubiKey was touched %d times for 8 signatures", got)
+	}
 }
 
 // TestPINPolicy verifies that the agent honors non-default PIN policies
 // (no prompts for PINPolicyNever, one prompt per signature for PINPolicyAlways).
-func TestPINPolicy(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.provision(piv.PINPolicyNever, piv.TouchPolicyNever)
-		for i := range 2 {
-			if err := e.sign(key); err != nil {
-				t.Fatalf("PIN policy never, signature %d: %v", i+1, err)
-			}
-		}
-		if got := e.prompts(); len(got) != 0 {
-			t.Errorf("PIN policy never: the user was asked for the PIN %d times", len(got))
-		}
-		e.agent.Close()
+func TestPINPolicy(t *testing.T) { eachFirmware(t, testPINPolicy) }
 
-		key = e.provision(piv.PINPolicyAlways, piv.TouchPolicyNever)
-		for i := range 2 {
-			if err := e.sign(key); err != nil {
-				t.Fatalf("PIN policy always, signature %d: %v", i+1, err)
-			}
+func testPINPolicy(t *testing.T, e *env) {
+	key := e.provision(piv.PINPolicyNever, piv.TouchPolicyNever)
+	for i := range 2 {
+		if err := e.sign(key); err != nil {
+			t.Fatalf("PIN policy never, signature %d: %v", i+1, err)
 		}
-		if got := e.prompts(); len(got) != 2 {
-			t.Errorf("PIN policy always: the user was asked for the PIN %d times, want once per signature", len(got))
+	}
+	if got := e.prompts(); len(got) != 0 {
+		t.Errorf("PIN policy never: the user was asked for the PIN %d times", len(got))
+	}
+	e.agent.Close()
+
+	key = e.provision(piv.PINPolicyAlways, piv.TouchPolicyNever)
+	for i := range 2 {
+		if err := e.sign(key); err != nil {
+			t.Fatalf("PIN policy always, signature %d: %v", i+1, err)
 		}
-		if got := e.card.Touches(); got != 0 {
-			t.Errorf("the YubiKey was touched %d times for keys that need no touch", got)
-		}
-	})
+	}
+	if got := e.prompts(); len(got) != 2 {
+		t.Errorf("PIN policy always: the user was asked for the PIN %d times, want once per signature", len(got))
+	}
+	if got := e.touches(); got != 0 {
+		t.Errorf("the YubiKey was touched %d times for keys that need no touch", got)
+	}
 }
 
 // TestAlwaysPINTries verifies that PINPolicyAlways prompts report remaining
 // tries (or -1 when unknown on firmware < 5.3) even when already verified,
 // never 0.
-func TestAlwaysPINTries(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.provision(piv.PINPolicyAlways, piv.TouchPolicyNever)
-		for i := range 2 {
-			if err := e.sign(key); err != nil {
-				t.Fatalf("signature %d: %v", i+1, err)
-			}
+func TestAlwaysPINTries(t *testing.T) { eachFirmware(t, testAlwaysPINTries) }
+
+func testAlwaysPINTries(t *testing.T, e *env) {
+	key := e.provision(piv.PINPolicyAlways, piv.TouchPolicyNever)
+	for i := range 2 {
+		if err := e.sign(key); err != nil {
+			t.Fatalf("signature %d: %v", i+1, err)
 		}
-		// The second prompt occurs while the PIN is still verified from the first.
-		want := []int{3, 3}
-		if !e.metadata() {
-			want = []int{3, -1}
-		}
-		if got := e.prompts(); !slices.Equal(got, want) {
-			t.Errorf("the PIN prompts had %v tries left, want %v (-1 is no count)", got, want)
-		}
-	})
+	}
+	// The second prompt occurs while the PIN is still verified from the first.
+	want := []int{3, 3}
+	if !e.metadata() {
+		want = []int{3, -1}
+	}
+	if got := e.prompts(); !slices.Equal(got, want) {
+		t.Errorf("the PIN prompts had %v tries left, want %v (-1 is no count)", got, want)
+	}
 }
 
 func TestHybridKeys(t *testing.T) { eachFirmware(t, testHybridKeys) }
@@ -784,123 +784,123 @@ func testOtherSlots(t *testing.T, e *env) {
 
 // TestOtherProgram verifies that another program can share the YubiKey with
 // the agent and reuse PIN verification across both connections.
-func TestOtherProgram(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
-		e.keys()
-		other := e.otherProgram()
-		if err := other.Begin(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := other.Certificate(e.retired(0x82)); err != nil {
-			t.Errorf("the other program can't read the certificate: %v", err)
-		}
-		if err := other.VerifyPIN("hunter22"); err != nil {
-			t.Fatal(err)
-		}
-		if err := other.End(); err != nil {
-			t.Fatal(err)
-		}
+func TestOtherProgram(t *testing.T) { eachFirmware(t, testOtherProgram) }
 
-		if err := e.sign(key); err != nil {
-			t.Fatalf("signature after the other program verified the PIN: %v", err)
-		}
-		if got := e.prompts(); len(got) != 0 {
-			t.Errorf("the user was asked for the PIN %d times after typing it in the other program", len(got))
-		}
-		if st, err := other.PINStatus(); err != nil || !st.Verified {
-			t.Errorf("after a signature, the other program has PINStatus() = %+v, %v", st, err)
-		}
-	})
+func testOtherProgram(t *testing.T, e *env) {
+	key := e.setup("hunter22")[0]
+	e.keys()
+	other := e.otherProgram()
+	if err := other.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.Certificate(e.retired(0x82)); err != nil {
+		t.Errorf("the other program can't read the certificate: %v", err)
+	}
+	if err := other.VerifyPIN("hunter22"); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.End(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.sign(key); err != nil {
+		t.Fatalf("signature after the other program verified the PIN: %v", err)
+	}
+	if got := e.prompts(); len(got) != 0 {
+		t.Errorf("the user was asked for the PIN %d times after typing it in the other program", len(got))
+	}
+	if st, err := other.PINStatus(); err != nil || !st.Verified {
+		t.Errorf("after a signature, the other program has PINStatus() = %+v, %v", st, err)
+	}
 }
 
 // TestOtherApplication verifies that the agent re-selects PIV and re-prompts
 // for the PIN after another program switches applets.
-func TestOtherApplication(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		keys := e.setup("hunter22")
-		key := keys[0]
-		if err := e.sign(key); err != nil {
-			t.Fatal(err)
-		}
-		c, err := e.agent.client.Backend.Connect(e.reader(), piv.Shared)
-		if err != nil {
-			t.Fatalf("another program can't open the YubiKey: %v", err)
-		}
-		defer c.Close(piv.LeaveCard)
-		selectOpenPGP := []byte{0x00, 0xa4, 0x04, 0x00, 0x06, 0xd2, 0x76, 0x00, 0x01, 0x24, 0x01}
-		if resp, err := c.Transmit(selectOpenPGP); err != nil || !bytes.Equal(resp, []byte{0x90, 0x00}) {
-			t.Fatalf("selecting the OpenPGP application: %x, %v", resp, err)
-		}
+func TestOtherApplication(t *testing.T) { eachFirmware(t, testOtherApplication) }
 
-		if listed := e.keys(); !sameKeys(listed, keys) {
-			t.Errorf("after another application was selected the agent lists %v", listed)
-		}
-		if err := e.sign(key); err != nil {
-			t.Fatalf("signature after another application was selected: %v", err)
-		}
-		if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
-			t.Errorf("the PIN prompts were %v, want one before and one after", got)
-		}
-	})
+func testOtherApplication(t *testing.T, e *env) {
+	keys := e.setup("hunter22")
+	key := keys[0]
+	if err := e.sign(key); err != nil {
+		t.Fatal(err)
+	}
+	c, err := e.agent.client.Backend.Connect(e.reader(), piv.Shared)
+	if err != nil {
+		t.Fatalf("another program can't open the YubiKey: %v", err)
+	}
+	defer c.Close(piv.LeaveCard)
+	selectOpenPGP := []byte{0x00, 0xa4, 0x04, 0x00, 0x06, 0xd2, 0x76, 0x00, 0x01, 0x24, 0x01}
+	if resp, err := c.Transmit(selectOpenPGP); err != nil || !bytes.Equal(resp, []byte{0x90, 0x00}) {
+		t.Fatalf("selecting the OpenPGP application: %x, %v", resp, err)
+	}
+
+	if listed := e.keys(); !sameKeys(listed, keys) {
+		t.Errorf("after another application was selected the agent lists %v", listed)
+	}
+	if err := e.sign(key); err != nil {
+		t.Fatalf("signature after another application was selected: %v", err)
+	}
+	if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
+		t.Errorf("the PIN prompts were %v, want one before and one after", got)
+	}
 }
 
 // TestCardReset verifies that the agent reconnects and re-prompts for the PIN
 // after another program resets the card.
-func TestCardReset(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
-		if err := e.sign(key); err != nil {
-			t.Fatal(err)
-		}
-		if err := e.otherProgram().CloseWith(piv.ResetCard); err != nil {
-			t.Fatal(err)
-		}
-		if err := e.sign(key); err != nil {
-			t.Fatalf("signature after another program reset the card: %v", err)
-		}
-		if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
-			t.Errorf("the PIN prompts were %v, want one before and one after", got)
-		}
-	})
+func TestCardReset(t *testing.T) { eachFirmware(t, testCardReset) }
+
+func testCardReset(t *testing.T, e *env) {
+	key := e.setup("hunter22")[0]
+	if err := e.sign(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.otherProgram().CloseWith(piv.ResetCard); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.sign(key); err != nil {
+		t.Fatalf("signature after another program reset the card: %v", err)
+	}
+	if got := e.prompts(); !slices.Equal(got, []int{3, 3}) {
+		t.Errorf("the PIN prompts were %v, want one before and one after", got)
+	}
 }
 
 // TestPromptReleasesCard verifies that the agent ends its transaction while
 // prompting for the PIN so other programs are not blocked.
-func TestPromptReleasesCard(t *testing.T) {
-	eachFirmware(t, func(t *testing.T, e *env) {
-		key := e.setup("hunter22")[0]
-		e.keys()
-		other := e.otherProgram()
-		used := false
-		e.duringPrompt(func() {
-			done := make(chan error, 1)
-			go func() {
-				if err := other.Begin(); err != nil {
-					done <- err
-					return
-				}
-				_, err := other.Certificate(e.retired(0x82))
-				other.End()
+func TestPromptReleasesCard(t *testing.T) { eachFirmware(t, testPromptReleasesCard) }
+
+func testPromptReleasesCard(t *testing.T, e *env) {
+	key := e.setup("hunter22")[0]
+	e.keys()
+	other := e.otherProgram()
+	used := false
+	e.duringPrompt(func() {
+		done := make(chan error, 1)
+		go func() {
+			if err := other.Begin(); err != nil {
 				done <- err
-			}()
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Errorf("the other program during the PIN prompt: %v", err)
-				}
-				used = true
-			case <-time.After(2 * time.Second):
-				t.Error("the other program has to wait for the PIN prompt")
+				return
 			}
-		})
-		if err := e.sign(key); err != nil {
-			t.Fatalf("signature: %v", err)
-		}
-		if !used {
-			t.Error("the other program didn't get to use the YubiKey during the PIN prompt")
+			_, err := other.Certificate(e.retired(0x82))
+			other.End()
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("the other program during the PIN prompt: %v", err)
+			}
+			used = true
+		case <-time.After(2 * time.Second):
+			t.Error("the other program has to wait for the PIN prompt")
 		}
 	})
+	if err := e.sign(key); err != nil {
+		t.Fatalf("signature: %v", err)
+	}
+	if !used {
+		t.Error("the other program didn't get to use the YubiKey during the PIN prompt")
+	}
 }
 
 // TestUnsupported verifies that Add, Remove, and Lock are rejected.

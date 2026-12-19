@@ -21,13 +21,35 @@ func TestMain(m *testing.M) {
 	hwtest.Main(m)
 }
 
-// hardwareTests are the agent tests that also run against real hardware keys.
-// Other tests require fakeyk to simulate unplugging, refusing touches, or
-// counting touches.
+// hardwareTests are the agent and setup tests that also run against real
+// hardware keys. Remaining tests require fakeyk to simulate unplugging,
+// refused touches, full storage, or firmware profiles not present on hardware.
 var hardwareTests = []struct {
 	name string
 	test func(t *testing.T, e *env)
 }{
+	{"List", testList},
+	{"ListNotSetUp", testListNotSetUp},
+	{"ListNoCertificate", testListNoCertificate},
+	{"LogNoKey", testLogNoKey},
+	{"ListBroken", testListBroken},
+	{"Sign", testSign},
+	{"Login", testLogin},
+	{"WrongPIN", testWrongPIN},
+	{"RetryPIN", testRetryPIN},
+	{"SameWrongPIN", testSameWrongPIN},
+	{"SavedWrongPIN", testSavedWrongPIN},
+	{"BlockedPIN", testBlockedPIN},
+	{"CancelPIN", testCancelPIN},
+	{"StaleConnection", testStaleConnection},
+	{"Forget", testForget},
+	{"Concurrent", testConcurrent},
+	{"PINPolicy", testPINPolicy},
+	{"AlwaysPINTries", testAlwaysPINTries},
+	{"OtherProgram", testOtherProgram},
+	{"OtherApplication", testOtherApplication},
+	{"CardReset", testCardReset},
+	{"PromptReleasesCard", testPromptReleasesCard},
 	{"HybridKeys", testHybridKeys},
 	{"HybridPINPolicies", testHybridPINPolicies},
 	{"HybridBroken", testHybridBroken},
@@ -50,6 +72,17 @@ var hardwareTests = []struct {
 	{"SetupLargeObject", testSetupLargeObject},
 	{"SetupObjects", testSetupObjects},
 	{"SetupOlderVersionObjects", testSetupOlderVersionObjects},
+	{"SetupAgainNextToAgent", testSetupAgainNextToAgent},
+	{"SetupPINTries", testSetupPINTries},
+	{"SetupUnknownManagementKey", func(t *testing.T, e *env) { testSetupUnknownManagementKey(t, e, 24) }},
+	{"SetupNextToAgent", testSetupNextToAgent},
+	{"SetupBadPIN", testSetupBadPIN},
+	{"SetupLastTry", testSetupLastTry},
+	{"SetupReset", testSetupReset},
+	{"SetupUnknownKey", testSetupUnknownKey},
+	{"SetupNoRoom", testSetupNoRoom},
+	{"SetupManagementKey", testSetupManagementKey},
+	{"SetupYubiKeyManager", testSetupYubiKeyManager},
 }
 
 // serialBackend reads the YubiKey serial number on every Connect to satisfy
