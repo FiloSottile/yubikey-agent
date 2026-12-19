@@ -548,18 +548,24 @@ func (e *env) unchanged(pin, puk string) {
 	if err := yk.VerifyPIN(pin); err != nil {
 		e.t.Errorf("the PIN after setup: %v", err)
 	}
-	if err := yk.SetPUK(puk, puk); err != nil {
+	if puk == piv.DefaultPUK && e.metadata() {
+		if isDef, err := yk.PUKDefault(); err != nil || !isDef {
+			e.t.Errorf("after setup PUKDefault() = %v, %v, want true", isDef, err)
+		}
+	} else if err := yk.SetPUK(puk, puk); err != nil {
 		e.t.Errorf("the PUK after setup: %v", err)
 	}
 }
 
 func TestSetupRejectedPIN(t *testing.T) {
 	e := newEnv(t, fakeyk.Firmware574FIPS)
-	out, err := e.typeSetup("hunter", "hunter")
-	if err == nil || !strings.Contains(err.Error(), "did not accept the new PIN") {
-		t.Errorf("setup: %v, want it to say that the YubiKey did not accept the PIN\n%s", err, out)
+	for _, pin := range []string{"hunter", "12345678"} {
+		out, err := e.typeSetup(pin, pin)
+		if err == nil || !strings.Contains(err.Error(), "did not accept the new PIN") {
+			t.Errorf("setup with %q: %v, want it to say that the YubiKey did not accept the PIN\n%s", pin, err, out)
+		}
+		e.unchanged(piv.DefaultPIN, piv.DefaultPUK)
 	}
-	e.unchanged(piv.DefaultPIN, piv.DefaultPUK)
 
 	keys := e.setup("hunter22")
 	e.signEach(keys)
@@ -861,7 +867,11 @@ func TestSetupUnplugged(t *testing.T) {
 				if yk.VerifyPIN(piv.DefaultPIN) == nil {
 					t.Errorf("unplugged at command %d: the second setup finished with the default PIN", n)
 				}
-				if yk.SetPUK(piv.DefaultPUK, piv.DefaultPUK) == nil {
+				if e.metadata() {
+					if isDef, err := yk.PUKDefault(); err != nil || isDef {
+						t.Errorf("unplugged at command %d: after the second setup PUKDefault() = %v, %v, want false", n, isDef, err)
+					}
+				} else if yk.SetPUK(piv.DefaultPUK, piv.DefaultPUK) == nil {
 					t.Errorf("unplugged at command %d: the second setup finished with the default PUK", n)
 				}
 				yk.Close()
@@ -900,6 +910,16 @@ func testSetupReset(t *testing.T, e *env) {
 	}
 }
 
+// setupAfterOtherKey uses the existing PIN on cards where the other tool
+// had to change the default credentials before generating its key.
+func (e *env) setupAfterOtherKey() []ssh.PublicKey {
+	e.t.Helper()
+	if e.fips57() {
+		return e.completeSetup("hunter22")
+	}
+	return e.setup("hunter22")
+}
+
 // TestSetupKeyNoCertificate verifies that setup leaves an uncertificated key
 // untouched.
 func TestSetupKeyNoCertificate(t *testing.T) { eachFirmware(t, testSetupKeyNoCertificate) }
@@ -908,7 +928,7 @@ func testSetupKeyNoCertificate(t *testing.T, e *env) {
 	key := e.otherProgramKey()
 	// -include-weak-compatibility-key tries slot 9a first.
 	e.weakKey = true
-	keys := e.setup("hunter22")
+	keys := e.setupAfterOtherKey()
 	if got, want := keyTypes(keys), append(e.defaultTypes(), e.weakType()); !slices.Equal(got, want) {
 		t.Fatalf("setup printed keys of types %v, want %v", got, want)
 	}
@@ -943,7 +963,11 @@ func TestSetupOtherKey(t *testing.T) { eachFirmware(t, testSetupOtherKey) }
 
 func testSetupOtherKey(t *testing.T, e *env) {
 	yk := e.open()
-	pub, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, piv.Key{
+	mk := piv.DefaultManagementKey
+	if e.fips57() {
+		mk = e.otherToolAccess(yk, "hunter22", true)
+	}
+	pub, err := yk.GenerateKey(mk, piv.SlotAuthentication, piv.Key{
 		Algorithm:   piv.AlgorithmEC384,
 		PINPolicy:   piv.PINPolicyOnce,
 		TouchPolicy: piv.TouchPolicyNever,
@@ -955,7 +979,7 @@ func testSetupOtherKey(t *testing.T, e *env) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := yk.SetCertificate(piv.DefaultManagementKey, piv.SlotAuthentication, cert); err != nil {
+	if err := yk.SetCertificate(mk, piv.SlotAuthentication, cert); err != nil {
 		t.Fatal(err)
 	}
 	yk.Close()
@@ -964,7 +988,7 @@ func testSetupOtherKey(t *testing.T, e *env) {
 		t.Fatal(err)
 	}
 
-	keys := e.setup("hunter22")
+	keys := e.setupAfterOtherKey()
 	// The third-party P-384 key sorts after setup's own P-384 key.
 	if got, want := keyTypes(keys), append(e.defaultTypes(), ssh.KeyAlgoECDSA384); !slices.Equal(got, want) {
 		t.Fatalf("setup printed keys of types %v, want %v", got, want)
@@ -996,7 +1020,17 @@ func testSetupUnknownKey(t *testing.T, e *env) {
 	if !e.ed25519() {
 		t.Skip("this firmware has no X25519 keys")
 	}
-	pub := e.x25519Key(e.retired(0x82))
+	resp := e.generateX25519(e.retired(0x82))
+	if !e.x25519() {
+		if !bytes.Equal(resp, []byte{0x6a, 0x80}) {
+			t.Errorf("generating an X25519 key: %x, want 6a80", resp)
+		}
+		return
+	}
+	if len(resp) != 39 || !bytes.HasSuffix(resp, []byte{0x90, 0x00}) {
+		t.Fatalf("generating an X25519 key: %x", resp)
+	}
+	pub := resp[5:37]
 	keys := e.setup("hunter22")
 	if got, want := keyTypes(keys), e.defaultTypes(); !slices.Equal(got, want) {
 		t.Fatalf("setup printed keys of types %v, want %v", got, want)
@@ -1016,7 +1050,7 @@ func testSetupUnknownKey(t *testing.T, e *env) {
 		t.Fatal(err)
 	}
 	// Verify slot 82's GET METADATA response still contains the X25519 public key.
-	resp, err := c.Transmit([]byte{0x00, 0xf7, 0x00, 0x82})
+	resp, err = c.Transmit([]byte{0x00, 0xf7, 0x00, 0x82})
 	if err != nil || !bytes.Contains(resp, pub) {
 		t.Errorf("the metadata of slot 82 is %x, %v, want the X25519 key %x", resp, err, pub)
 	}
@@ -1241,7 +1275,7 @@ func testSetupNoRoom(t *testing.T, e *env) {
 }
 
 // TestSetupManagementKey verifies that setup stores a non-default management
-// key in PIN-protected metadata and uses 3DES where supported (AES-192 on YubiKey 6).
+// key in PIN-protected metadata and uses 3DES where supported.
 func TestSetupManagementKey(t *testing.T) { eachFirmware(t, testSetupManagementKey) }
 
 func testSetupManagementKey(t *testing.T, e *env) {
@@ -1279,9 +1313,10 @@ func testSetupManagementKey(t *testing.T, e *env) {
 	if _, err := c.Transmit(selectPIV); err != nil {
 		t.Fatal(err)
 	}
-	// Expect 3DES for age-plugin-yubikey compatibility, or AES-192 on YubiKey 6.
+	// Use 3DES for age-plugin-yubikey compatibility on 4.3.7, 5.4.3 FIPS,
+	// and 5.7.1. Firmware 5.7.4 FIPS and YubiKey 6 use AES-192 instead.
 	alg, name := byte(0x03), "Triple DES"
-	if e.version.Major >= 6 {
+	if !e.tdes() {
 		alg, name = 0x0a, "AES-192"
 	}
 	resp, err := c.Transmit([]byte{0x00, 0xf7, 0x00, 0x9b})
@@ -1363,11 +1398,12 @@ func TestUnsignedCertificate(t *testing.T) {
 func TestMakeKey(t *testing.T) { eachFirmware(t, testMakeKey) }
 
 func testMakeKey(t *testing.T, e *env) {
-	e.mu.Lock()
-	e.pin = piv.DefaultPIN
-	e.mu.Unlock()
 	yk := e.open()
-	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+	pin, mk := e.approve(yk)
+	e.mu.Lock()
+	e.pin = pin
+	e.mu.Unlock()
+	if err := yk.VerifyPIN(pin); err != nil {
 		t.Fatal(err)
 	}
 	// Provision weakest first across consecutive retired slots.
@@ -1377,7 +1413,7 @@ func testMakeKey(t *testing.T, e *env) {
 		ssh.KeyAlgoMLDSA44Ed25519, ssh.KeyAlgoMLDSA87P384,
 	} {
 		slot, _ := piv.RetiredKeyManagementSlot(0x82 + uint32(i))
-		key, err := makeKey(yk, piv.DefaultManagementKey, slot, keyType)
+		key, err := makeKey(yk, mk, slot, keyType)
 		if needs := strings.Contains(keyType, "ed25519"); needs && !e.ed25519() {
 			if err == nil {
 				t.Errorf("makeKey(%s) worked on a YubiKey without Ed25519", keyType)

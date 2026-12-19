@@ -59,6 +59,11 @@ var ErrInvalidCertificate = errors.New("the slot holds an object that is not a r
 // or a timed-out touch prompt.
 var ErrSecurityStatus = errors.New("security status not satisfied")
 
+// ErrConditionsNotSatisfied is returned for APDU status 6985 (conditions of
+// use not satisfied), such as PIN/PUK policy rejection or operations blocked
+// until a FIPS YubiKey leaves factory defaults.
+var ErrConditionsNotSatisfied = errors.New("conditions of use not satisfied")
+
 // apduErr is an error interacting with the PIV application on the smart card.
 // This error may wrap more accessible errors, like ErrNotFound or an instance
 // of AuthErr, so callers are encouraged to use errors.Is and errors.As for
@@ -122,6 +127,8 @@ func (a *apduErr) Unwrap() error {
 		return ErrNotFound
 	case st == 0x6982:
 		return ErrSecurityStatus
+	case st == 0x6985:
+		return ErrConditionsNotSatisfied
 	case st == 0x6300:
 		return AuthErr{0}
 	case st == 0x6983:

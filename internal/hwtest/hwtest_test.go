@@ -36,6 +36,11 @@ func eachFirmware(t *testing.T, f func(t *testing.T, fw *fakeyk.Firmware)) {
 	}
 }
 
+func isFIPS57(fw *fakeyk.Firmware) bool {
+	v := fw.Version()
+	return fw.FIPS() && (v.Major > 5 || v.Major == 5 && v.Minor >= 7)
+}
+
 // open connects to the sole card exposed by b and registers cleanup.
 func open(t *testing.T, b piv.Backend) *piv.YubiKey {
 	t.Helper()
@@ -63,8 +68,18 @@ func untouched(t *testing.T, card *fakeyk.Card) {
 	if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
 		t.Errorf("the card doesn't have the default PIN: %v", err)
 	}
-	if err := yk.SetPUK(piv.DefaultPUK, piv.DefaultPUK); err != nil {
-		t.Errorf("the card doesn't have the default PUK: %v", err)
+	checkDefaultPUK(t, yk)
+}
+
+func checkDefaultPUK(t *testing.T, yk *piv.YubiKey) {
+	t.Helper()
+	// Newer FIPS keys won't let us set the PUK to its factory default.
+	if isDef, err := yk.PUKDefault(); errors.Is(err, errors.ErrUnsupported) {
+		if err := yk.SetPUK(piv.DefaultPUK, piv.DefaultPUK); err != nil {
+			t.Errorf("the card doesn't have the default PUK: %v", err)
+		}
+	} else if err != nil || !isDef {
+		t.Errorf("PUKDefault() = %v, %v, want true, nil", isDef, err)
 	}
 }
 
@@ -231,15 +246,31 @@ func TestReadOnlyCommands(t *testing.T) {
 func TestEnumerate(t *testing.T) {
 	a := fakeyk.NewTest(t, fakeyk.Firmware437, testKey)
 	b := fakeyk.NewTest(t, fakeyk.Firmware571, testKey+1)
+	c := fakeyk.NewTest(t, fakeyk.Firmware543FIPS, testKey+2)
+	d := fakeyk.NewTest(t, fakeyk.Firmware574FIPS, testKey+3)
 	other := fakeyk.NewTest(t, fakeyk.Firmware571, otherKey)
-	allowed := []uint32{testKey, testKey + 1, testKey + 2}
+	allowed := []uint32{testKey, testKey + 1, testKey + 2, testKey + 3}
 
-	keys, err := enumerate(fakeyk.NewBackend(a, b), allowed)
+	keys, err := enumerate(fakeyk.NewBackend(a, b, c, d), allowed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(keys) != 2 || keys[0].String() != "4.3.7 #11111111" || keys[1].String() != "5.7.1 #11111112" {
-		t.Errorf("enumerate() = %v", keys)
+	want := []struct {
+		name string
+		fips bool
+	}{
+		{"4.3.7 #11111111", false},
+		{"5.7.1 #11111112", false},
+		{"5.4.3 FIPS #11111113", true},
+		{"5.7.4 FIPS #11111114", true},
+	}
+	if len(keys) != len(want) {
+		t.Fatalf("enumerate() = %v, want %d keys", keys, len(want))
+	}
+	for i, k := range keys {
+		if k.String() != want[i].name || k.FIPS != want[i].fips {
+			t.Errorf("key %d = %q, FIPS %v, want %q, FIPS %v", i, k, k.FIPS, want[i].name, want[i].fips)
+		}
 	}
 
 	// Any non-allowlisted card aborts enumeration regardless of position.
@@ -255,7 +286,7 @@ func TestEnumerate(t *testing.T) {
 	if keys, err := enumerate(fakeyk.NewBackend(), allowed); err != nil || len(keys) != 0 {
 		t.Errorf("enumerate() with no cards = %v, %v", keys, err)
 	}
-	for _, card := range []*fakeyk.Card{a, b, other} {
+	for _, card := range []*fakeyk.Card{a, b, c, d, other} {
 		untouched(t, card)
 	}
 }
@@ -295,16 +326,25 @@ func TestReset(t *testing.T) {
 		if err := yk.SetPIN(piv.DefaultPIN, "abcdefgh"); err != nil {
 			t.Fatal(err)
 		}
+		slotKey := testSlotKey
+		wantPUK := "unknown"
+		if isFIPS57(fw) {
+			if err := yk.SetPUK(piv.DefaultPUK, "abcdefgh"); err != nil {
+				t.Fatal(err)
+			}
+			slotKey.PINPolicy = piv.PINPolicyOnce
+			wantPUK = `"abcdefgh"`
+		}
 		key := bytes.Repeat([]byte{0x42}, 24)
 		if err := yk.SetManagementKey(piv.DefaultManagementKey, key); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := yk.GenerateKey(key, piv.SlotAuthentication, testSlotKey); err != nil {
+		if _, err := yk.GenerateKey(key, piv.SlotAuthentication, slotKey); err != nil {
 			t.Fatal(err)
 		}
 		yk.Close()
 
-		want := `PIN "abcdefgh", PUK unknown, management key 424242424242424242424242424242424242424242424242`
+		want := `PIN "abcdefgh", PUK ` + wantPUK + `, management key 424242424242424242424242424242424242424242424242`
 		if got := credentials(); got != want {
 			t.Errorf("credentials after the changes:\n%s\nwant:\n%s", got, want)
 		}
@@ -338,7 +378,13 @@ func TestReset(t *testing.T) {
 		if err := yk.SetPUK(PIN, PIN); err != nil {
 			t.Errorf("the PUK of a key at rest: %v", err)
 		}
-		if _, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, testSlotKey); err != nil {
+		if isFIPS57(fw) {
+			// A default management key prevents generation on these cards.
+			err = yk.AuthenticateManagementKey(piv.DefaultManagementKey)
+		} else {
+			_, err = yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, testSlotKey)
+		}
+		if err != nil {
 			t.Errorf("the management key of a key at rest: %v", err)
 		}
 		yk.Close()
@@ -399,7 +445,22 @@ func TestCompare(t *testing.T) {
 		if err := yk.VerifyPIN(wrongPIN); err == nil {
 			t.Fatal("VerifyPIN with the wrong PIN worked")
 		}
-		pub, err := yk.GenerateKey(piv.DefaultManagementKey, piv.SlotAuthentication, testSlotKey)
+		pin, mk, slotKey := piv.DefaultPIN, piv.DefaultManagementKey, testSlotKey
+		if isFIPS57(card.Firmware()) {
+			pin = PIN
+			if err := yk.SetPIN(piv.DefaultPIN, pin); err != nil {
+				t.Fatal(err)
+			}
+			if err := yk.SetPUK(piv.DefaultPUK, PIN); err != nil {
+				t.Fatal(err)
+			}
+			mk = bytes.Repeat([]byte{0x42}, 24)
+			if err := yk.SetManagementKey(piv.DefaultManagementKey, mk); err != nil {
+				t.Fatal(err)
+			}
+			slotKey.PINPolicy = piv.PINPolicyOnce
+		}
+		pub, err := yk.GenerateKey(mk, piv.SlotAuthentication, slotKey)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -407,7 +468,7 @@ func TestCompare(t *testing.T) {
 		if _, err := yk.PINPolicy(piv.SlotAuthentication); err != nil {
 			t.Fatal(err)
 		}
-		if err := yk.VerifyPIN(piv.DefaultPIN); err != nil {
+		if err := yk.VerifyPIN(pin); err != nil {
 			t.Fatal(err)
 		}
 		priv, err := yk.PrivateKey(piv.SlotAuthentication, pub)

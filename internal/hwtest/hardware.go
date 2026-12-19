@@ -25,7 +25,9 @@ import (
 // are allowed to wipe.
 var testKeys = []uint32{
 	6645644,  // YubiKey 4, firmware 4.3.7
+	17182111, // YubiKey 5C Nano FIPS, firmware 5.4.3 FIPS
 	28457390, // YubiKey 5Ci, firmware 5.7.1
+	38156630, // YubiKey 5C Nano FIPS, firmware 5.7.4 FIPS
 	60001279, // YubiKey 5 NFC, firmware 6.0.0 beta 1
 }
 
