@@ -528,6 +528,18 @@ func enterPIN(yk *piv.YubiKey, out io.Writer, readPIN func() ([]byte, error)) ([
 // existing credentials and keys intact. If defaultPIN is true, the card is
 // known to use DefaultPIN so no existing-PIN prompt is shown.
 func completeSetup(yk *piv.YubiKey, weak, defaultPIN bool, out io.Writer, readPIN func() ([]byte, error)) ([]*cardKey, error) {
+	// Pre-fetch the firmware version before verifying the PIN: setCertificate
+	// calls Version, and on pre-release firmware the first call switches
+	// applets (clearing PIN verification). Subsequent calls are cached.
+	if _, err := beginYK(yk); err != nil {
+		return nil, fmt.Errorf("Failed to access the YubiKey: %w", err)
+	}
+	_, err := yk.Version()
+	yk.End()
+	if err != nil {
+		return nil, fmt.Errorf("Failed to read the firmware version: %w", err)
+	}
+
 	pin := []byte(piv.DefaultPIN)
 	var m *piv.Metadata
 	if defaultPIN {
@@ -766,6 +778,8 @@ func setCertificate(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, cert *
 	if len(cert.Raw) <= largeCertificate {
 		return yk.SetCertificate(managementKey, slot, cert)
 	}
+	// Cached by completeSetup before PIN verification, avoiding an applet
+	// switch on pre-release firmware that would clear the PIN.
 	v, err := yk.Version()
 	if err != nil {
 		return err
