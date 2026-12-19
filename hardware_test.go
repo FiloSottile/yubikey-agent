@@ -69,6 +69,7 @@ var hardwareTests = []struct {
 	{"SetupChangedPINAndPUK", testSetupChangedPINAndPUK},
 	{"SetupStoredKey", testSetupStoredKey},
 	{"SetupDefaultPIN", testSetupDefaultPIN},
+	{"SetupWrongStoredKey", testSetupWrongStoredKey},
 	{"SetupLargeObject", testSetupLargeObject},
 	{"SetupObjects", testSetupObjects},
 	{"SetupOlderVersionObjects", testSetupOlderVersionObjects},

@@ -232,6 +232,31 @@ func testSetupUnknownManagementKey(t *testing.T, e *env, size int) {
 	}
 }
 
+// TestSetupWrongStoredKey verifies that setup fails with errManagementKey when
+// the stored PIN-protected management key does not match the active one.
+func TestSetupWrongStoredKey(t *testing.T) { eachFirmware(t, testSetupWrongStoredKey) }
+
+func testSetupWrongStoredKey(t *testing.T, e *env) {
+	yk := e.open()
+	stored := e.otherToolAccess(yk, "hunter22", true)
+	other := make([]byte, 24)
+	rand.Read(other)
+	if err := yk.SetManagementKey(stored, other); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+
+	out, err := e.typeSetup("hunter22")
+	const message = "Setup can't work with this YubiKey: the management key\n" +
+		"is not the default and it is not PIN protected."
+	if err == nil || !strings.Contains(err.Error(), message) {
+		t.Errorf("setup: %v, want it to say that it can't get the management key\n%s", err, out)
+	}
+	if certs := e.certificates(); len(certs) != 0 {
+		t.Errorf("setup made %d keys without the management key", len(certs))
+	}
+}
+
 // TestSetupNextToAgent verifies that setup coexists with a running agent,
 // releases transactions during PIN prompts, and resets the card afterward so
 // neither PIN nor management key authentication leaks to other connections.
