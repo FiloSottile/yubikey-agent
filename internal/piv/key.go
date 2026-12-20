@@ -986,7 +986,7 @@ func ykSignMLDSA(tx *scTx, slot Slot, pub *mldsa.PublicKey, message []byte, opts
 		return nil, errors.New("ML-DSA context longer than 255 bytes")
 	}
 
-	// Template: empty response tag (0x82), optional context (0x83), message (0x81).
+	// Template: empty response tag (0x82), optional context (0x87), message (0x81).
 	data := []byte{0x82, 0x00}
 	if context != "" {
 		data = append(data, marshalASN1(0x87, []byte(context))...)
