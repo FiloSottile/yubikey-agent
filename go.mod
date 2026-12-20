@@ -1,6 +1,8 @@
 module filippo.io/yubikey-agent
 
-go 1.27.5
+go 1.27.0
+
+toolchain go1.27.5
 
 require (
 	github.com/twpayne/go-pinentry-minimal v0.0.0-20220113210447-2a5dc4396c2a
