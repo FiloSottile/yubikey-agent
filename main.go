@@ -144,10 +144,12 @@ type Agent struct {
 	// duration of each request via begin/End.
 	cards map[string]*card
 	// owners maps marshaled SSH public keys from the most recent List to the
-	// card that served them. It is only a hint for unlock to try that card
-	// first; unlock still verifies the key on the card and falls back to
-	// scanning all readers if needed.
-	owners map[string]*card
+	// PC/SC reader name that served them. It is only a hint for unlock to try
+	// a.cards[reader] first; unlock still verifies the key on the card and
+	// falls back to scanning all readers if needed. Storing reader names rather
+	// than *card pointers avoids opening a duplicate connection via a stale
+	// *card after an unplug/replug.
+	owners map[string]string
 	// wrongPIN tracks YubiKeys (by serial number) whose last PIN attempt was
 	// rejected, until a valid PIN is verified. Persisting it across requests
 	// and reconnects tells pinentry to prompt interactively instead of silently
@@ -390,9 +392,9 @@ func (a *Agent) list(explain bool) ([]*cardKey, error) {
 		return nil, failed
 	}
 	slices.SortStableFunc(keys, func(a, b *cardKey) int { return cmp.Compare(a.card.serial, b.card.serial) })
-	a.owners = make(map[string]*card)
+	a.owners = make(map[string]string)
 	for _, k := range keys {
-		a.owners[string(k.public.Marshal())] = k.card
+		a.owners[string(k.public.Marshal())] = k.card.reader
 	}
 	return keys, nil
 }
@@ -619,7 +621,7 @@ func (a *Agent) unlock(key ssh.PublicKey) (*card, ssh.AlgorithmSigner, piv.PINPo
 	skip := func(err error) bool {
 		return errors.Is(err, errNoMatch) || errors.Is(err, errUnreachable)
 	}
-	hint := a.owners[string(key.Marshal())]
+	hint := a.cards[a.owners[string(key.Marshal())]]
 	if hint != nil {
 		s, policy, err := a.unlockCard(hint, key)
 		if !skip(err) {

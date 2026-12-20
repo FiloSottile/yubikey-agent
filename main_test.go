@@ -421,6 +421,38 @@ func TestReplug(t *testing.T) {
 	})
 }
 
+// TestReplugStaleHint verifies that signing after an unplug/replug without
+// re-listing (e.g. ssh-add -T) does not leak a PC/SC connection through a
+// stale a.owners entry.
+func TestReplugStaleHint(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		keys := e.setup("hunter22")
+		e.keys()
+		e.card.Unplug()
+		if listed := e.keys(); len(listed) != 0 {
+			t.Fatalf("with the YubiKey unplugged the agent lists %v", listed)
+		}
+		e.card.Plug()
+		// Sign an unknown key to populate a.cards with a fresh *card without
+		// refreshing a.owners.
+		if err := e.sign(otherKey(t)); err == nil {
+			t.Fatal("the agent signed with a key that no YubiKey has")
+		}
+		if err := e.sign(keys[0]); err != nil {
+			t.Fatalf("signature after the YubiKey came back: %v", err)
+		}
+		if err := e.connect().RemoveAll(); err != nil {
+			t.Fatal(err)
+		}
+		// Exclusive open succeeds only if Close released every connection.
+		yk, err := openYK(&e.agent.client, piv.Exclusive)
+		if err != nil {
+			t.Fatalf("after ssh-add -D, another program can't open the YubiKey exclusively: %v", err)
+		}
+		yk.Close()
+	})
+}
+
 // staleBackend simulates a PC/SC handle becoming stale: calling expire causes
 // all previously opened connections to fail subsequent Transmit calls.
 type staleBackend struct {
