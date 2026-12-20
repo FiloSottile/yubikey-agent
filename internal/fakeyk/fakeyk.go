@@ -43,20 +43,19 @@ func notModeled(format string, args ...any) error {
 // ErrCrashed is returned when a command triggers a modeled firmware crash that
 // makes the card unresponsive.
 //
-// On YubiKey 4 (< 5.0), modifying or deleting a data object crashes the card
-// if another object larger than 2805 bytes was written after it. The target
-// object is deleted (even on an overwrite) while other objects remain intact.
-// YubiKey 5 firmware before 5.4.3 is reported to exhibit the same bug (see
-// [piv.YubiKey.SetObject]), though fakeyk does not include a profile for it.
-// The fake reproduces this bug with three simplifications:
+// On YubiKey 4 (< 5.0), modifying or deleting an existing data object crashes
+// the card and deletes that object if any object written after it exceeds 2805
+// bytes. Other objects remain intact. Once crashed, modifying or deleting any
+// existing object crashes the card again until PIV is reset, though writing
+// new objects still works. YubiKey 5 firmware before 5.4.3 has the same bug
+// (see [piv.YubiKey.SetObject]), though fakeyk has no profile for it.
 //
-//   - The current connection fails permanently, while a new connection can
-//     reach the card immediately (real hardware takes 0.3–4.4s to recover).
-//   - After a crash, modifying or deleting any existing object returns
-//     [ErrNotModeled] until PIV is reset, because real hardware's post-crash
-//     object layout can trigger unexpected crashes.
-//   - Real hardware occasionally hangs on a PIV reset after a crash until
-//     replugged; the fake always accepts the reset.
+// The fake simplifies this behavior in two ways:
+//
+//   - The current connection fails permanently, while a new connection
+//     succeeds immediately (real hardware takes 0.3–4.4s to recover).
+//   - Real hardware occasionally hangs on the next command after a crash
+//     until replugged; the fake always recovers.
 var ErrCrashed = errors.New("fakeyk: the card stopped answering")
 
 // Firmware describes the behavior of a specific YubiKey firmware version,
@@ -305,11 +304,12 @@ type Card struct {
 	released *sync.Cond
 	conns    []*conn
 	// transaction is the connection currently holding a transaction, if any.
-	transaction *conn
-	untouched   bool
-	unplugged   bool
-	touches     int
-	crashes     []string
+	transaction    *conn
+	untouched      bool
+	unplugged      bool
+	touches        int
+	crashes        []string
+	crashesAllowed bool
 
 	// now is the card's simulated clock, advanced only by Advance.
 	now time.Duration
@@ -339,16 +339,29 @@ func (c *Card) Firmware() *Firmware { return c.fw }
 func (c *Card) Serial() uint32 { return c.serial }
 
 // NewTest is like [New], but registers a test cleanup that fails the test if
-// the card ever crashes (see [ErrCrashed]).
+// the card ever crashes (see [ErrCrashed]), unless the test calls
+// [Card.AllowCrashes].
 func NewTest(t TB, fw *Firmware, serial uint32) *Card {
 	c := New(fw, serial)
 	t.Cleanup(func() {
 		t.Helper()
-		for _, crash := range c.Crashes() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.crashesAllowed {
+			return
+		}
+		for _, crash := range c.crashes {
 			t.Errorf("the fake YubiKey crashed: %s", crash)
 		}
 	})
 	return c
+}
+
+// AllowCrashes prevents [NewTest] from failing the test if the card crashes.
+func (c *Card) AllowCrashes() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.crashesAllowed = true
 }
 
 // TB is the subset of [testing.TB] required by [NewTest].

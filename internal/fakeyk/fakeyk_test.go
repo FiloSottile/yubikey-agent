@@ -177,16 +177,32 @@ func TestCrash(t *testing.T) {
 			}
 		}
 
-		// Writing new objects still works, but modifying existing ones returns
-		// ErrNotModeled until PIV is reset.
+		// Writing new objects still works, but modifying or deleting any
+		// existing object crashes again and deletes it until PIV is reset—even
+		// the large object itself (0x0f) or an object written after it (0x10).
 		resp, err = put(0x10, 300)
 		ok("writing the lost object again", resp, err)
 		resp, err = put(0x12, 0)
 		ok("deleting an object that is not there", resp, err)
-		for _, id := range []byte{0x0d, 0x0f, 0x10} {
-			if resp, err := put(id, 50); !errors.Is(err, ErrNotModeled) {
-				t.Errorf("firmware %v: changing object %02x after the crash: got % x, %v, want ErrNotModeled", fw, id, resp, err)
+		for i, id := range []byte{0x0d, 0x0f, 0x10} {
+			n := 50
+			if i == 1 {
+				n = 0
 			}
+			if resp, err := put(id, n); !errors.Is(err, ErrCrashed) {
+				t.Errorf("firmware %v: changing object %02x after the crash: got % x, %v, want ErrCrashed", fw, id, resp, err)
+			}
+			conn.Close(piv.LeaveCard)
+			connect()
+			if got := size(id); got != -1 {
+				t.Errorf("firmware %v: object %02x has %d bytes after it crashed the card, want none", fw, id, got)
+			}
+		}
+		if got := size(0x0e); got != 2805 {
+			t.Errorf("firmware %v: object 0e has %d bytes after the crashes, want 2805", fw, got)
+		}
+		if len(card.Crashes()) != 4 {
+			t.Errorf("firmware %v: Crashes() = %v", fw, card.Crashes())
 		}
 
 		// A PIV reset clears the post-crash state.
@@ -202,7 +218,7 @@ func TestCrash(t *testing.T) {
 		if _, err = put(0x0d, 0); !errors.Is(err, ErrCrashed) {
 			t.Errorf("firmware %v: deleting an object before a large one: got %v, want ErrCrashed", fw, err)
 		}
-		if len(card.Crashes()) != 2 {
+		if len(card.Crashes()) != 5 {
 			t.Errorf("firmware %v: Crashes() = %v", fw, card.Crashes())
 		}
 	}

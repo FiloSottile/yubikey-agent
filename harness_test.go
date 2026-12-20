@@ -483,6 +483,13 @@ func (e *env) provision(pin piv.PINPolicy, touch piv.TouchPolicy) ssh.PublicKey 
 	return key
 }
 
+// objectFault reports whether this firmware has the < 5.4.3 bug where
+// modifying an object written before a large object crashes the card.
+func (e *env) objectFault() bool {
+	v := e.version
+	return v.Major < 5 || v.Major == 5 && (v.Minor < 4 || v.Minor == 4 && v.Patch < 3)
+}
+
 func (e *env) ed25519() bool {
 	v := e.version
 	return v.Major > 5 || v.Major == 5 && v.Minor >= 7

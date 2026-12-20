@@ -22,8 +22,9 @@ func TestMain(m *testing.M) {
 }
 
 // hardwareTests are the agent and setup tests that also run against real
-// hardware keys. Remaining tests require fakeyk to simulate unplugging,
-// refused touches, full storage, or firmware profiles not present on hardware.
+// YubiKeys. Omitted tests either need fakeyk (unplugs, refused touches, full
+// storage, or unavailable firmware) or intentionally crash the card, which can
+// wedge a real YubiKey until replugged.
 var hardwareTests = []struct {
 	name string
 	test func(t *testing.T, e *env)
@@ -75,7 +76,10 @@ var hardwareTests = []struct {
 	{"SetupOtherStoredData", testSetupOtherStoredData},
 	{"SetupWrongStoredKey", testSetupWrongStoredKey},
 	{"SetupLargeObject", testSetupLargeObject},
+	{"SetupLargeOtherObject", func(t *testing.T, e *env) { testSetupLargeOtherObject(t, e, 0x5fff11) }},
+	{"SetupLargePIVDataObject", func(t *testing.T, e *env) { testSetupLargeOtherObject(t, e, 0x5fa195) }},
 	{"SetupObjects", testSetupObjects},
+	{"SetupMediumObject", testSetupMediumObject},
 	{"SetupOlderVersionObjects", testSetupOlderVersionObjects},
 	{"SetupAgainNextToAgent", testSetupAgainNextToAgent},
 	{"SetupPINTries", testSetupPINTries},

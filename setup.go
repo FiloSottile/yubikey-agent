@@ -109,6 +109,13 @@ var errManagementKey = errors.New("‼️  Setup can't work with this YubiKey: t
 var errNoRoom = errors.New("‼️  This YubiKey has no free slots for new keys!\n" +
 	"\n" + wipeAdvice)
 
+var errCrashed = errors.New("‼️  The YubiKey stopped answering while setup rearranged its data\n" +
+	"\n" +
+	"If it wasn't unplugged, it probably hit a bug of firmware before 5.4.3.\n" +
+	"We tried working around it, but some other tool must have triggered it in the past.\n" +
+	"Setup can't finish without a reset.\n" +
+	"\n" + wipeAdvice)
+
 var errNoKeys = errors.New("‼️  This YubiKey doesn't support any of the keys that yubikey-agent uses")
 
 var errBlocked = errors.New("‼️  The PIN of this YubiKey is blocked after too many wrong tries\n" +
@@ -296,8 +303,9 @@ func freeSlot(yk *piv.YubiKey, keyType string) (piv.Slot, error) {
 }
 
 // addKeys provisions any missing keys on yk and returns all keys served by the
-// agent. Must be called inside a transaction with the PIN verified.
-func addKeys(yk *piv.YubiKey, managementKey []byte, weak bool) ([]*cardKey, error) {
+// agent. Must be called inside a transaction with the PIN verified. Warnings
+// go to out.
+func addKeys(yk *piv.YubiKey, managementKey []byte, weak bool, out io.Writer) ([]*cardKey, error) {
 	unsupported := make(map[string]bool)
 	made := make(map[string]bool)
 	for {
@@ -320,7 +328,7 @@ func addKeys(yk *piv.YubiKey, managementKey []byte, weak bool) ([]*cardKey, erro
 		if err != nil {
 			return nil, err
 		}
-		_, err = makeKey(yk, managementKey, slot, keyType)
+		_, err = makeKey(yk, managementKey, slot, keyType, out)
 		switch {
 		case errors.Is(err, errors.ErrUnsupported):
 			unsupported[keyType] = true
@@ -703,7 +711,7 @@ func finishSetup(yk *piv.YubiKey, weak bool, pin string, newPIN, ours bool, out 
 			return nil, fmt.Errorf("Failed to change the Management Key: %w", err)
 		}
 	}
-	return addKeys(yk, key, weak)
+	return addKeys(yk, key, weak, out)
 }
 
 // keyTouchPolicy is the touch policy for newly generated keys. Hardware tests
@@ -747,8 +755,8 @@ var keyLayouts = map[string][]keyLayout{
 // nothing is written.
 //
 // Must be called inside a transaction with the PIN verified (needed to seal
-// the stored half of a hybrid key).
-func makeKey(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, keyType string) (ssh.PublicKey, error) {
+// the stored half of a hybrid key). Warnings go to out (see [setCertificate]).
+func makeKey(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, keyType string, out io.Writer) (ssh.PublicKey, error) {
 	layouts := keyLayouts[keyType]
 	if len(layouts) == 0 {
 		return nil, fmt.Errorf("Setup doesn't make keys of type %s", keyType)
@@ -804,17 +812,18 @@ func makeKey(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, keyType strin
 	if err != nil {
 		return nil, err
 	}
-	if err := setCertificate(yk, managementKey, slot, cert); err != nil {
+	if err := setCertificate(yk, managementKey, slot, cert, out); errors.Is(err, errCrashed) {
+		return nil, err
+	} else if err != nil {
 		return nil, fmt.Errorf("Failed to store certificate: %w", err)
 	}
 	return sshKey, nil
 }
 
-// largeCertificate is the certificate size threshold above which
-// setCertificate works around the firmware < 5.4.3 object-deletion bug (see
-// [piv.YubiKey.SetObject]). YubiKey 4.3.7 fails above 2805 bytes; 2048 is a
-// conservative margin well above P-384 and below ssh-mldsa87-p384.
-const largeCertificate = 2048
+// largeObject is the object size threshold above which setCertificate works
+// around the firmware < 5.4.3 object-deletion bug (see [piv.YubiKey.SetObject]).
+// YubiKey 4.3.7 fails above 2805 bytes; 32 bytes are a safety margin.
+const largeObject = 2805 - 32
 
 // movedObjects are PIV data objects other tools commonly modify after setup:
 // PRINTED (PIN-protected management key), pivman data, and CHUID. Deleted in
@@ -822,16 +831,30 @@ const largeCertificate = 2048
 // for the shortest possible window.
 var movedObjects = []uint32{0x5fc109, 0x5fff00, 0x5fc102}
 
-// setCertificate writes cert to slot (requires a verified PIN).
+// fragileNotice warns the user when setup could not relocate movedObjects
+// after a large certificate on firmware < 5.4.3.
+const fragileNotice = "💣  This YubiKey has a firmware bug that can cause data loss.\n" +
+	"We tried working around it, but some other tool already triggered it in the past.\n" +
+	"If PIV settings are changed in the future, the YubiKey could crash\n" +
+	"and the management key might get lost.\n" +
+	"\n" + wipeAdvice
+
+// setCertificate writes cert to slot. Must be called inside a transaction with
+// the PIN verified.
 //
 // On firmware < 5.4.3, writing a large certificate leaves earlier objects
-// vulnerable to deletion when modified (see [piv.YubiKey.SetObject]). For
-// large certificates on affected firmware, setCertificate temporarily deletes
-// movedObjects, writes cert, and restores them afterward so they sit after the
-// large certificate. Unplugging during this window can lose the stored
-// management key.
-func setCertificate(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, cert *x509.Certificate) error {
-	if len(cert.Raw) <= largeCertificate {
+// vulnerable to crashing the card when later modified (see
+// [piv.YubiKey.SetObject]). To keep common mutable objects safe,
+// setCertificate deletes movedObjects before writing a large cert and restores
+// them afterward so they live after it in storage. Unplugging during this
+// window can lose the stored management key.
+//
+// If a large object is already on the card, deleting movedObjects would itself
+// trigger the crash, so setCertificate skips the move and prints fragileNotice
+// to out. If an unchecked large object (or an earlier crash) still crashes the
+// card during the delete, setCertificate returns errCrashed immediately.
+func setCertificate(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, cert *x509.Certificate, out io.Writer) error {
+	if len(cert.Raw) <= largeObject {
 		return yk.SetCertificate(managementKey, slot, cert)
 	}
 	// Cached by completeSetup before PIN verification, avoiding an applet
@@ -843,20 +866,30 @@ func setCertificate(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, cert *
 	if v.Major > 5 || v.Major == 5 && (v.Minor > 4 || v.Minor == 4 && v.Patch >= 3) {
 		return yk.SetCertificate(managementKey, slot, cert)
 	}
-	// Skip relocating if another large certificate is already present: deleting
-	// movedObjects could trigger the bug.
-	slots := []piv.Slot{piv.SlotAuthentication, piv.SlotSignature, piv.SlotKeyManagement, piv.SlotCardAuthentication}
-	for key := uint32(0x82); key <= 0x95; key++ {
-		retired, _ := piv.RetiredKeyManagementSlot(key)
-		slots = append(slots, retired)
+	// Check for an existing large object before deleting movedObjects, since
+	// deleting an object written before a large one triggers the crash. Cover
+	// the attestation certificate (5FFF01), Yubico ykpiv MSROOTS (5FFF10-15),
+	// standard PIV objects including all slot certificates (5FC101-23), and
+	// age-plugin-yubikey piv-data objects (5FA100 | slot).
+	ids := []uint32{0x5fff01, 0x5fff10, 0x5fff11, 0x5fff12, 0x5fff13, 0x5fff14, 0x5fff15,
+		0x5fa19a, 0x5fa19c, 0x5fa19d, 0x5fa19e}
+	for id := uint32(0x5fc101); id <= 0x5fc123; id++ {
+		ids = append(ids, id)
 	}
-	for _, other := range slots {
-		data, err := yk.Object(other.Object)
+	for id := uint32(0x5fa182); id <= 0x5fa195; id++ {
+		ids = append(ids, id)
+	}
+	for _, id := range ids {
+		data, err := yk.Object(id)
 		if err != nil && !errors.Is(err, piv.ErrNotFound) {
-			return fmt.Errorf("reading the certificate of slot %v: %w", other, err)
+			return fmt.Errorf("reading object %06x: %w", id, err)
 		}
-		if len(data) > largeCertificate {
-			return yk.SetCertificate(managementKey, slot, cert)
+		if len(data) > largeObject {
+			if err := yk.SetCertificate(managementKey, slot, cert); err != nil {
+				return err
+			}
+			fmt.Fprintln(out, fragileNotice)
+			return nil
 		}
 	}
 
@@ -878,6 +911,12 @@ func setCertificate(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, cert *
 	var deleted []object
 	for _, o := range slices.Backward(objects) {
 		if err = yk.DeleteObject(managementKey, o.id); err != nil {
+			// If the card stopped answering (an unrecognized large object or
+			// an earlier crash triggered the firmware bug), the connection is
+			// dead so we cannot restore deleted objects.
+			if yk.Ping() != nil {
+				return errCrashed
+			}
 			break
 		}
 		deleted = append(deleted, o)

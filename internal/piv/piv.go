@@ -1072,8 +1072,12 @@ func (yk *YubiKey) Object(id uint32) ([]byte, error) {
 // deletes the object.
 //
 // Caution: on YubiKey 4 and YubiKey 5 firmware before 5.4.3 (reported on 5.2.4
-// and 5.4.2, fixed in 5.4.3), overwriting an existing object crashes the card
-// and deletes that object if any object written after it exceeds 2805 bytes.
+// and 5.4.2, fixed in 5.4.3), overwriting or deleting an existing object
+// crashes the card and deletes that object if any object written after it
+// exceeds 2805 bytes. The card stops answering for 0.3 to 4.4 seconds (and
+// occasionally hangs on the next command until replugged). Once crashed,
+// modifying or deleting any existing object crashes the card again until a PIV
+// reset, though writing new objects still works.
 //
 // https://github.com/igloo22225/lugh/blob/c12b3a39f4eec80b945b88297cfbeb29be5580665300f71b46b0e974cfd2a983/docs/piv-setup-and-recovery.md
 func (yk *YubiKey) SetObject(key []byte, id uint32, data []byte) error {

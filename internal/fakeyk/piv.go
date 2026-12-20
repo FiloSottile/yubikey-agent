@@ -123,8 +123,8 @@ type pivState struct {
 	// objectOrder tracks stored object IDs in write order (oldest first) to
 	// model the YubiKey 4 fragileObject crash bug.
 	objectOrder []uint32
-	// crashedObjects records whether a previous PUT DATA crash left the
-	// on-card object order indeterminate until PIV is reset.
+	// crashedObjects is set after a PUT DATA crash and cleared on PIV reset.
+	// While set, modifying or deleting any existing object crashes again.
 	crashedObjects bool
 }
 
@@ -799,7 +799,11 @@ func (c *Card) putData(p1, p2 byte, data []byte) ([]byte, uint16, error) {
 	old, replaces := c.objects[id]
 	at := slices.Index(c.objectOrder, id)
 	if replaces && c.crashedObjects {
-		return nil, 0, notModeled("PUT DATA of object %06x, which is on the card, after a crash", id)
+		// After a crash, modifying or deleting any existing object crashes again.
+		delete(c.objects, id)
+		c.objectOrder = slices.Delete(c.objectOrder, at, at+1)
+		return nil, 0, c.crash("PUT DATA of object %06x (%d bytes) after an earlier crash, on firmware %v",
+			id, len(old), c.fw)
 	}
 	if replaces && c.fw.fragileObject > 0 {
 		for _, later := range c.objectOrder[at+1:] {

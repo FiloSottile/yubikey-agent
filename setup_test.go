@@ -17,6 +17,7 @@ import (
 	"encoding/asn1"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"slices"
 	"strings"
@@ -874,12 +875,50 @@ func testSetupObjects(t *testing.T, e *env) {
 	}
 	yk.Close()
 
-	keys := e.setup("hunter22")
+	out, err := e.runSetup("hunter22", "hunter22")
+	if err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	if strings.Contains(out, fragileNotice) {
+		t.Errorf("setup warned about the firmware bug:\n%s", out)
+	}
+	keys := publicKeys(out)
+	e.mu.Lock()
+	e.pin = "hunter22"
+	e.mu.Unlock()
 	yk = e.open()
 	if got, err := yk.Object(chuid); err != nil || string(got) != "a CHUID" {
 		t.Errorf("after setup the CHUID is %q, %v", got, err)
 	}
 	yk.Close()
+	e.otherToolChanges("hunter22")
+	e.signEach(keys)
+}
+
+// TestSetupMediumObject runs setup with a 2,500-byte object in MSROOTS, which
+// is too small to trigger the firmware bug. Setup moves its objects as if the
+// object weren't there, so other tools can still change them.
+func TestSetupMediumObject(t *testing.T) { eachFirmware(t, testSetupMediumObject) }
+
+func testSetupMediumObject(t *testing.T, e *env) {
+	const msroots = 0x5fff11
+	yk := e.open()
+	if err := yk.SetObject(piv.DefaultManagementKey, msroots, make([]byte, 2500)); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+
+	out, err := e.runSetup("hunter22", "hunter22")
+	if err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	if strings.Contains(out, fragileNotice) {
+		t.Errorf("setup warned about the firmware bug:\n%s", out)
+	}
+	keys := publicKeys(out)
+	e.mu.Lock()
+	e.pin = "hunter22"
+	e.mu.Unlock()
 	e.otherToolChanges("hunter22")
 	e.signEach(keys)
 }
@@ -955,6 +994,91 @@ func testSetupLargeObject(t *testing.T, e *env) {
 	}
 	if err := yk.AuthenticateManagementKey(key); err != nil {
 		t.Errorf("the stored management key after setup: %v", err)
+	}
+	yk.End()
+	e.signEach(keys)
+}
+
+// TestSetupLargeOtherObject checks that setup detects a large non-certificate
+// object (MSROOTS 0x5FFF11, which ykpiv writes in up to 3,063-byte chunks),
+// skips relocating movedObjects, and warns about the firmware < 5.4.3 bug.
+func TestSetupLargeOtherObject(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) { testSetupLargeOtherObject(t, e, 0x5fff11) })
+}
+
+// TestSetupLargePIVDataObject checks the same for a large age-plugin-yubikey
+// piv-data object (0x5FA195).
+func TestSetupLargePIVDataObject(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) { testSetupLargeOtherObject(t, e, 0x5fa195) })
+}
+
+// TestSetupLargeUnknownObject checks what happens when a large object sits at
+// an unrecognized tag: on firmware < 5.4.3, deleting movedObjects crashes the
+// YubiKey and setup fails with errCrashed.
+func TestSetupLargeUnknownObject(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		const unknown = 0x5fb001
+		if !e.objectFault() {
+			testSetupLargeOtherObject(t, e, unknown)
+			return
+		}
+		e.card.AllowCrashes()
+		yk := e.open()
+		key := e.otherToolAccess(yk, "hunter22", false)
+		if err := yk.SetObject(key, unknown, make([]byte, 3000)); err != nil {
+			t.Fatal(err)
+		}
+		yk.Close()
+		if out, err := e.runSetup("hunter22", "hunter22"); !errors.Is(err, errCrashed) {
+			t.Fatalf("setup returned %v, want errCrashed\n%s", err, out)
+		}
+	})
+}
+
+func testSetupLargeOtherObject(t *testing.T, e *env, id uint32) {
+	const chuid = 0x5fc102
+	yk := e.open()
+	key := e.otherToolAccess(yk, "hunter22", false)
+	if err := yk.SetObject(key, chuid, []byte("a CHUID")); err != nil {
+		t.Fatal(err)
+	}
+	large := make([]byte, 3000)
+	rand.Read(large)
+	if err := yk.SetObject(key, id, large); err != nil {
+		t.Fatal(err)
+	}
+	yk.Close()
+
+	out, err := e.runSetup("hunter22", "hunter22")
+	if err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	if got := strings.Contains(out, fragileNotice); got != e.objectFault() {
+		t.Errorf("setup warned about the firmware bug: %v, want %v\n%s", got, e.objectFault(), out)
+	}
+	if got, want := keyTypes(publicKeys(out)), e.defaultTypes(); !slices.Equal(got, want) {
+		t.Fatalf("setup printed keys of types %v, want %v", got, want)
+	}
+	if got := e.managementKey("hunter22"); !bytes.Equal(got, key) {
+		t.Fatal("the stored management key changed")
+	}
+
+	// Run setup again with -include-weak-compatibility-key to confirm the
+	// stored management key still works.
+	e.weakKey = true
+	keys := e.setup("hunter22")
+	if got, want := keyTypes(keys), append(e.defaultTypes(), e.weakType()); !slices.Equal(got, want) {
+		t.Fatalf("the second setup printed keys of types %v, want %v", got, want)
+	}
+	yk = e.otherProgram()
+	if err := yk.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := yk.Object(id); err != nil || !bytes.Equal(got, large) {
+		t.Errorf("after setup the large object has %d bytes, %v", len(got), err)
+	}
+	if got, err := yk.Object(chuid); err != nil || string(got) != "a CHUID" {
+		t.Errorf("after setup the CHUID is %q, %v", got, err)
 	}
 	yk.End()
 	e.signEach(keys)
@@ -1381,7 +1505,7 @@ func testSetupInterrupted(t *testing.T, e *env) {
 	if err := yk.VerifyPIN("hunter22"); err != nil {
 		t.Fatal(err)
 	}
-	first, err := makeKey(yk, mk, e.retired(0x82), firstType)
+	first, err := makeKey(yk, mk, e.retired(0x82), firstType, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1613,7 +1737,7 @@ func testMakeKey(t *testing.T, e *env) {
 		ssh.KeyAlgoMLDSA44Ed25519, ssh.KeyAlgoMLDSA87P384,
 	} {
 		slot, _ := piv.RetiredKeyManagementSlot(0x82 + uint32(i))
-		key, err := makeKey(yk, testKey, slot, keyType)
+		key, err := makeKey(yk, testKey, slot, keyType, io.Discard)
 		if needs := strings.Contains(keyType, "ed25519"); needs && !e.ed25519() {
 			if err == nil {
 				t.Errorf("makeKey(%s) worked on a YubiKey without Ed25519", keyType)
