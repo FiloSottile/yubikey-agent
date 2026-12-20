@@ -231,8 +231,9 @@ func testSetupUnknownManagementKey(t *testing.T, e *env, size int) {
 		}
 		yk.Close()
 
-		// Setup changes the default PIN (and PUK) before reading PIN-protected
-		// metadata, since firmware 5.7 FIPS refuses to read it earlier.
+		// Setup rotates DefaultPIN (and DefaultPUK on firmware >= 5.3.0) before
+		// reading PIN-protected metadata, since firmware 5.7 FIPS refuses to
+		// read it earlier.
 		out, err := e.typeSetup(piv.DefaultPIN, "hunter22", "hunter22")
 		const message = "Setup can't work with this YubiKey: the management key\n" +
 			"is not the default and it is not PIN protected."
@@ -243,8 +244,8 @@ func testSetupUnknownManagementKey(t *testing.T, e *env, size int) {
 			t.Errorf("setup: %v, want it to say that it changed the PIN\n%s", err, out)
 		}
 
-		// On a second run, the PIN and PUK are already changed so pinNotice
-		// should not be printed.
+		// On a second run, the PIN (and PUK on firmware >= 5.3.0) is already
+		// non-default, so pinNotice should not be printed.
 		out, err = e.typeSetup("hunter22")
 		if err == nil || !strings.Contains(err.Error(), message) {
 			t.Errorf("second setup: %v, want it to say that it can't get the management key\n%s", err, out)
@@ -280,6 +281,11 @@ func testSetupWrongStoredKey(t *testing.T, e *env) {
 	}
 	if certs := e.certificates(); len(certs) != 0 {
 		t.Errorf("setup made %d keys without the management key", len(certs))
+	}
+	// Failing on an unusable management key must not consume a PUK retry on
+	// firmware < 5.3.0 (otherwise repeated runs would block the PUK).
+	if got := e.pukTries("hunter22"); got != 3 {
+		t.Errorf("after setup, the PUK has %d tries left, want 3", got)
 	}
 }
 

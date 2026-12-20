@@ -447,29 +447,37 @@ func choosePIN(out io.Writer, readPIN func() ([]byte, error)) ([]byte, error) {
 
 const pukNotice = "⚠️  The PUK was not the default one, so setup couldn't set it."
 
-// setPUK changes DefaultPUK to pin and reports whether it was changed. If the
-// PUK is already non-default, setPUK leaves it intact and prints pukNotice to
-// out unless ours is true (meaning a previous setup is expected to have already
-// changed the PUK). Must be called inside a transaction.
+// setPUK changes DefaultPUK to pin when firmware supports checking PUKDefault
+// (>= 5.3.0), reporting whether the PUK was changed. If the PUK is already
+// non-default, it leaves it intact and prints pukNotice to out unless ours is
+// true (meaning a previous setup is expected to have already changed the PUK).
 //
-// On firmware >= 5.3.0, PUKDefault checks without consuming a retry. On older
-// firmware, SetPUK is attempted directly (which consumes one retry if the PUK
-// is non-default), so the attempt is skipped when ours is true.
-func setPUK(yk *piv.YubiKey, pin string, ours bool, out io.Writer) (changed bool, err error) {
+// On firmware < 5.3.0, detecting DefaultPUK requires trying SetPUK, which
+// consumes a retry if the PUK is non-default. In that case setPUK does nothing
+// and returns blind=true (unless ours is true) so the caller can defer tryPUK
+// until after authenticating the management key. Must be called inside a
+// transaction.
+func setPUK(yk *piv.YubiKey, pin string, ours bool, out io.Writer) (changed, blind bool, err error) {
 	isDefault, err := yk.PUKDefault()
 	switch {
 	case errors.Is(err, errors.ErrUnsupported):
-		if ours {
-			return false, nil
-		}
+		return false, !ours, nil
 	case err != nil:
-		return false, fmt.Errorf("Failed to check the PUK: %w", err)
+		return false, false, fmt.Errorf("Failed to check the PUK: %w", err)
 	case !isDefault:
 		if !ours {
 			fmt.Fprintln(out, pukNotice)
 		}
-		return false, nil
+		return false, false, nil
 	}
+	changed, err = tryPUK(yk, pin, out)
+	return changed, false, err
+}
+
+// tryPUK attempts to change DefaultPUK to pin and reports whether it succeeded.
+// If the PUK is not the default, SetPUK consumes a retry and tryPUK prints
+// pukNotice to out. Must be called inside a transaction.
+func tryPUK(yk *piv.YubiKey, pin string, out io.Writer) (changed bool, err error) {
 	err = yk.SetPUK(piv.DefaultPUK, pin)
 	var wrong piv.AuthErr
 	if errors.As(err, &wrong) {
@@ -608,7 +616,10 @@ const pinNotice = "However, updating the PIN or PUK did work."
 //
 // PIN and PUK rotation happen before reading PIN-protected metadata because
 // firmware 5.7 FIPS refuses to read PIN-protected objects while any of the
-// PIN, PUK, or management key is still at its factory default.
+// PIN, PUK, or management key is still at its factory default. On firmware
+// < 5.3.0 (which lacks GET METADATA), probing DefaultPUK is deferred until
+// after authenticating the management key so failing early on an unusable
+// management key does not consume a PUK retry.
 func finishSetup(yk *piv.YubiKey, weak bool, pin string, newPIN, ours bool, out io.Writer) (keys []*cardKey, err error) {
 	changed := newPIN
 	defer func() {
@@ -625,11 +636,11 @@ func finishSetup(yk *piv.YubiKey, weak bool, pin string, newPIN, ours bool, out 
 	// If the PIN was still DefaultPIN, another tool (such as "ykman piv access
 	// set-retries") may have reset both PIN and PUK, so don't assume a previous
 	// setup's PUK change still holds.
-	if set, err := setPUK(yk, pin, ours && !newPIN, out); err != nil {
+	set, blind, err := setPUK(yk, pin, ours && !newPIN, out)
+	if err != nil {
 		return nil, err
-	} else if set {
-		changed = true
 	}
+	changed = changed || set
 
 	m, err := yk.Metadata(pin)
 	if errors.Is(err, piv.ErrConditionsNotSatisfied) {
@@ -653,6 +664,17 @@ func finishSetup(yk *piv.YubiKey, weak bool, pin string, newPIN, ours bool, out 
 		return nil, errManagementKey
 	} else if err != nil {
 		return nil, fmt.Errorf("Failed to check the Management Key: %w", err)
+	}
+
+	// Now that the management key is authenticated, probe DefaultPUK on
+	// firmware < 5.3.0. This must happen before provisioning any key, since
+	// future runs will set ours=true and skip the blind probe.
+	if blind {
+		set, err := tryPUK(yk, pin, out)
+		if err != nil {
+			return nil, err
+		}
+		changed = changed || set
 	}
 
 	// Store and flag the management key before activating it so an unplug
