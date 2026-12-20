@@ -29,6 +29,7 @@ package piv
 // #cgo openbsd CFLAGS: -I/usr/local/include/PCSC
 // #cgo openbsd LDFLAGS: -L/usr/local/lib/
 // #cgo openbsd LDFLAGS: -lpcsclite
+// #include <stdlib.h>
 // #include <PCSC/winscard.h>
 // #include <PCSC/wintypes.h>
 import "C"
@@ -100,7 +101,9 @@ func (c *scContext) Connect(reader string, mode ShareMode) (*scHandle, error) {
 	if mode == Shared {
 		share = C.SCARD_SHARE_SHARED
 	}
-	rc := C.SCardConnect(c.ctx, C.CString(reader),
+	r := C.CString(reader)
+	defer C.free(unsafe.Pointer(r))
+	rc := C.SCardConnect(c.ctx, r,
 		share, C.SCARD_PROTOCOL_T1,
 		&handle, &activeProtocol)
 	if err := scCheck(rc); err != nil {
