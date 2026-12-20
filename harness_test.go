@@ -900,7 +900,7 @@ func samePublicKeys(a, b []ssh.PublicKey) bool {
 }
 
 // runSetup runs "yubikey-agent -setup" with pin and repeat as the two PIN
-// inputs, returning the captured stdout and any error.
+// inputs, returning the combined stderr and stdout output and any error.
 func (e *env) runSetup(pin, repeat string) (output string, err error) {
 	e.t.Helper()
 	return e.typeSetup(pin, repeat)
@@ -922,7 +922,7 @@ func (e *env) typeSetup(pins ...string) (output string, err error) {
 		return []byte(p), nil
 	}
 	out := &bytes.Buffer{}
-	err = setupYK(&e.agent.client, false, e.weakKey, nil, out, readPIN)
+	err = setupYK(&e.agent.client, false, e.weakKey, nil, out, out, readPIN)
 	return out.String(), err
 }
 

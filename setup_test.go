@@ -155,6 +155,40 @@ func testSetupOlderVersion(t *testing.T, e *env) {
 	}
 }
 
+// TestSetupOutput verifies that setup writes only authorized_keys lines to
+// keyOut and prompts/messages to out, so piping stdout does not capture
+// interactive prompts.
+func TestSetupOutput(t *testing.T) { eachFirmware(t, testSetupOutput) }
+
+func testSetupOutput(t *testing.T, e *env) {
+	e.olderSetup("hunter22")
+	typed := false
+	readPIN := func() ([]byte, error) {
+		if typed {
+			return nil, errors.New("the user pressed Ctrl-C")
+		}
+		typed = true
+		return []byte("hunter22"), nil
+	}
+	var out, keyOut bytes.Buffer
+	if err := setupYK(&e.agent.client, false, false, nil, &out, &keyOut, readPIN); err != nil {
+		t.Fatalf("setup failed: %v\n%s%s", err, out.String(), keyOut.String())
+	}
+	keys := publicKeys(keyOut.String())
+	if got, want := len(keys), len(e.defaultTypes())+1; got != want {
+		t.Errorf("setup wrote %d keys to the key output, want %d:\n%s", got, want, keyOut.String())
+	}
+	if lines := strings.Count(keyOut.String(), "\n"); lines != len(keys) {
+		t.Errorf("setup wrote %d lines to the key output, want only the %d keys:\n%s", lines, len(keys), keyOut.String())
+	}
+	if keys := publicKeys(out.String()); len(keys) != 0 {
+		t.Errorf("setup wrote %d keys to the other output:\n%s", len(keys), out.String())
+	}
+	if want := "PIN (3 tries left): "; !strings.Contains(out.String(), want) {
+		t.Errorf("setup didn't write the prompt %q to the other output:\n%s", want, out.String())
+	}
+}
+
 // TestSetupPINTries verifies that setup displays remaining PIN tries even when
 // the agent has already verified the PIN.
 func TestSetupPINTries(t *testing.T) { eachFirmware(t, testSetupPINTries) }

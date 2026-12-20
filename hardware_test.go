@@ -78,6 +78,7 @@ var hardwareTests = []struct {
 	{"SetupOlderVersionObjects", testSetupOlderVersionObjects},
 	{"SetupAgainNextToAgent", testSetupAgainNextToAgent},
 	{"SetupPINTries", testSetupPINTries},
+	{"SetupOutput", testSetupOutput},
 	{"SetupUnknownManagementKey", func(t *testing.T, e *env) { testSetupUnknownManagementKey(t, e, 24) }},
 	{"SetupNextToAgent", testSetupNextToAgent},
 	{"SetupBadPIN", testSetupBadPIN},

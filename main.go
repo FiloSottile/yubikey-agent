@@ -69,7 +69,7 @@ func main() {
 		readPIN := func() ([]byte, error) {
 			return term.ReadPassword(int(os.Stdin.Fd()))
 		}
-		if err := setupYK(&piv.Client{}, *resetFlag, *weakFlag, os.Stdin, os.Stdout, readPIN); err != nil {
+		if err := setupYK(&piv.Client{}, *resetFlag, *weakFlag, os.Stdin, os.Stderr, os.Stdout, readPIN); err != nil {
 			log.Fatalln(err)
 		}
 	} else {

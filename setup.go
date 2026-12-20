@@ -37,7 +37,11 @@ import (
 // and runs runSetup. If weak is true, setup also provisions a 256-bit
 // compatibility key. Transactions are released while waiting for user input.
 // Returned errors are formatted for direct display to the user.
-func setupYK(client *piv.Client, reset, weak bool, in io.Reader, out io.Writer, readPIN func() ([]byte, error)) error {
+//
+// Public keys in authorized_keys format are written to keyOut (stdout), while
+// prompts and status messages go to out (stderr), so the key output can be
+// piped without hiding interactive prompts.
+func setupYK(client *piv.Client, reset, weak bool, in io.Reader, out, keyOut io.Writer, readPIN func() ([]byte, error)) error {
 	yk, err := openYK(client, piv.Shared)
 	if errors.Is(err, errManyYubiKeys) {
 		return errManyYubiKeys
@@ -54,7 +58,7 @@ func setupYK(client *piv.Client, reset, weak bool, in io.Reader, out io.Writer, 
 			return err
 		}
 	}
-	printed, err := runSetup(yk, weak, out, readPIN)
+	printed, err := runSetup(yk, weak, out, keyOut, readPIN)
 	if printed && !reset {
 		disposition = piv.LeaveCard
 	}
@@ -333,7 +337,7 @@ func addKeys(yk *piv.YubiKey, managementKey []byte, weak bool) ([]*cardKey, erro
 // without modifying existing credentials or keys, or prints existing public
 // keys if nothing is missing (returning printed=true when no authentication
 // was performed).
-func runSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte, error)) (printed bool, err error) {
+func runSetup(yk *piv.YubiKey, weak bool, out, keyOut io.Writer, readPIN func() ([]byte, error)) (printed bool, err error) {
 	st, err := beginYK(yk)
 	if err != nil {
 		return false, fmt.Errorf("Failed to access the YubiKey: %w", err)
@@ -347,7 +351,7 @@ func runSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte,
 	if state == setupDone {
 		fmt.Fprintln(out, "✅ This YubiKey is already set up.")
 		fmt.Fprintln(out, "")
-		printKeys(out, keys)
+		printKeys(out, keyOut, keys)
 		return true, nil
 	}
 	ours := slices.ContainsFunc(keys, func(k *cardKey) bool { return ownCertificate(k.cert) })
@@ -359,16 +363,17 @@ func runSetup(yk *piv.YubiKey, weak bool, out io.Writer, readPIN func() ([]byte,
 	fmt.Fprintln(out, "✅ Done! This YubiKey is secured and ready to go.")
 	fmt.Fprintln(out, "🤏 When the YubiKey blinks, touch it to authorize the login.")
 	fmt.Fprintln(out, "")
-	printKeys(out, keys)
+	printKeys(out, keyOut, keys)
 	fmt.Fprintln(out, "")
 	fmt.Fprintln(out, "Next steps: ensure yubikey-agent is running via launchd/systemd/...,")
 	fmt.Fprintln(out, `set the SSH_AUTH_SOCK environment variable, and test with "ssh-add -L"`)
 	return false, nil
 }
 
-// printKeys writes keys to out strongest first (the order to try on a server),
-// opposite to the agent's listing order (see [cardKeys]).
-func printKeys(out io.Writer, keys []*cardKey) {
+// printKeys writes keys strongest first (the order to try on a server),
+// opposite to the agent's listing order (see [cardKeys]). Key descriptions
+// and guidance are written to out, and authorized_keys lines to keyOut.
+func printKeys(out, keyOut io.Writer, keys []*cardKey) {
 	keys = slices.Clone(keys)
 	slices.SortStableFunc(keys, func(a, b *cardKey) int {
 		return cmp.Compare(keyRank(a), keyRank(b))
@@ -412,7 +417,7 @@ func printKeys(out io.Writer, keys []*cardKey) {
 		default:
 			fmt.Fprintf(out, "A custom %s key (you know what you did):\n", k.public.Type())
 		}
-		out.Write(ssh.MarshalAuthorizedKey(k.public))
+		keyOut.Write(ssh.MarshalAuthorizedKey(k.public))
 		fmt.Fprintln(out, "")
 	}
 	fmt.Fprintln(out, "🙅 Don't add *all* of them to the same server.")
