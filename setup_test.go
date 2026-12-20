@@ -523,6 +523,44 @@ func testSetupDefaultPUK(t *testing.T, e *env) {
 	e.signEach(keys)
 }
 
+// TestSetupDefaultCredentialsAgain verifies that setup rotates both DefaultPIN
+// and DefaultPUK on a previously configured YubiKey whose credentials were
+// reset to factory defaults (for example by "ykman piv access set-retries").
+func TestSetupDefaultCredentialsAgain(t *testing.T) {
+	eachFirmware(t, testSetupDefaultCredentialsAgain)
+}
+
+func testSetupDefaultCredentialsAgain(t *testing.T, e *env) {
+	if e.fips57() {
+		t.Skip("firmware 5.7 FIPS refuses the factory PIN and PUK as new values")
+	}
+	e.setup("hunter22")
+	yk := e.otherProgram()
+	if err := yk.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.SetPIN("hunter22", piv.DefaultPIN); err != nil {
+		t.Fatal(err)
+	}
+	if err := yk.SetPUK("hunter22", piv.DefaultPUK); err != nil {
+		t.Fatal(err)
+	}
+	yk.End()
+
+	// Request a weak key so setup has a missing key to provision instead of
+	// stopping at setupDone.
+	e.weakKey = true
+	out, err := e.typeSetup(piv.DefaultPIN, "hunter33", "hunter33")
+	if err != nil {
+		t.Fatalf("setup failed: %v\n%s", err, out)
+	}
+	e.mu.Lock()
+	e.pin = "hunter33"
+	e.mu.Unlock()
+	e.credentials("hunter33", "hunter33")
+	e.signEach(publicKeys(out))
+}
+
 // TestSetupOtherStoredData verifies that setup preserves unknown entries in
 // the PRINTED (0x5fc109) object when storing a management key, except on
 // firmware 5.7 FIPS where the object cannot be read before the default

@@ -449,9 +449,8 @@ const pukNotice = "⚠️  The PUK was not the default one, so setup couldn't se
 
 // setPUK changes DefaultPUK to pin and reports whether it was changed. If the
 // PUK is already non-default, setPUK leaves it intact and prints pukNotice to
-// out unless ours is true (indicating the card already holds a yubikey-agent
-// key, so a previous setup already changed the PUK). Must be called inside a
-// transaction.
+// out unless ours is true (meaning a previous setup is expected to have already
+// changed the PUK). Must be called inside a transaction.
 //
 // On firmware >= 5.3.0, PUKDefault checks without consuming a retry. On older
 // firmware, SetPUK is attempted directly (which consumes one retry if the PUK
@@ -623,7 +622,10 @@ func finishSetup(yk *piv.YubiKey, weak bool, pin string, newPIN, ours bool, out 
 			return nil, fmt.Errorf("Failed to verify the new PIN: %w", err)
 		}
 	}
-	if set, err := setPUK(yk, pin, ours, out); err != nil {
+	// If the PIN was still DefaultPIN, another tool (such as "ykman piv access
+	// set-retries") may have reset both PIN and PUK, so don't assume a previous
+	// setup's PUK change still holds.
+	if set, err := setPUK(yk, pin, ours && !newPIN, out); err != nil {
 		return nil, err
 	} else if set {
 		changed = true
