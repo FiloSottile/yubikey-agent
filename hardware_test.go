@@ -42,6 +42,7 @@ var hardwareTests = []struct {
 	{"BlockedPIN", testBlockedPIN},
 	{"CancelPIN", testCancelPIN},
 	{"StaleConnection", testStaleConnection},
+	{"UnknownKeyMetadata", testUnknownKeyMetadata},
 	{"Forget", testForget},
 	{"Concurrent", testConcurrent},
 	{"PINPolicy", testPINPolicy},

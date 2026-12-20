@@ -453,6 +453,55 @@ func TestReplugStaleHint(t *testing.T) {
 	})
 }
 
+// TestUnknownKeyMetadata verifies that signing succeeds when slot metadata
+// contains an unrecognized origin or touch policy (e.g. from future firmware),
+// since the agent only needs the PIN policy. (No-op on firmware < 5.3.0, which
+// lacks GET METADATA.)
+func TestUnknownKeyMetadata(t *testing.T) { eachFirmware(t, testUnknownKeyMetadata) }
+
+func testUnknownKeyMetadata(t *testing.T, e *env) {
+	keys := e.setup("hunter22")
+	e.agent.client.Backend = unknownMetadataBackend{e.agent.client.Backend}
+	e.signEach(keys)
+}
+
+// unknownMetadataBackend rewrites the touch policy and origin in key slot
+// GET METADATA responses to unrecognized values (0x7f).
+type unknownMetadataBackend struct{ piv.Backend }
+
+func (b unknownMetadataBackend) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) {
+	c, err := b.Backend.Connect(reader, mode)
+	if err != nil {
+		return nil, err
+	}
+	return unknownMetadataConn{c}, nil
+}
+
+type unknownMetadataConn struct{ piv.Conn }
+
+func (c unknownMetadataConn) Transmit(cmd []byte) ([]byte, error) {
+	resp, err := c.Conn.Transmit(cmd)
+	// Only rewrite GET METADATA (INS 0xf7) for key slots, skipping PIN (0x80),
+	// PUK (0x81), and management key (0x9b).
+	if err != nil || len(cmd) < 4 || cmd[1] != 0xf7 || slices.Contains([]byte{0x80, 0x81, 0x9b}, cmd[3]) {
+		return resp, err
+	}
+	resp = bytes.Clone(resp)
+	// Walk leading single-byte-length TLVs: algorithm (0x01), policy (0x02:
+	// [pinPolicy, touchPolicy]), and origin (0x03).
+	for i := 0; i+1 < len(resp)-2; i += 2 + int(resp[i+1]) {
+		switch tag, n := resp[i], resp[i+1]; {
+		case tag == 0x02 && n == 2:
+			resp[i+3] = 0x7f
+		case tag == 0x03 && n == 1:
+			resp[i+2] = 0x7f
+		case tag > 0x03 || n >= 0x80:
+			return resp, nil
+		}
+	}
+	return resp, nil
+}
+
 // staleBackend simulates a PC/SC handle becoming stale: calling expire causes
 // all previously opened connections to fail subsequent Transmit calls.
 type staleBackend struct {

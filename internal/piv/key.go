@@ -712,14 +712,26 @@ func decodePublic(b []byte, alg Algorithm) (crypto.PublicKey, error) {
 // this reads slot metadata; on older firmware it falls back to attestation
 // (which only works for on-card generated keys).
 func (yk *YubiKey) PINPolicy(slot Slot) (PINPolicy, error) {
-	// Read the PIN policy from slot metadata (>= 5.3.0), falling back to the
-	// key's attestation certificate on older firmware that lacks GET METADATA.
-	info, err := yk.KeyInfo(slot)
+	// Parse only the policy TLV (tag 0x02) from GET METADATA rather than
+	// calling KeyInfo, so an unknown algorithm, origin, or touch policy from
+	// newer firmware does not prevent reading the PIN policy.
+	resp, err := yk.tx.Transmit(apdu{
+		instruction: insGetMetadata,
+		param2:      byte(slot.Key),
+	})
 	if err == nil {
-		return info.PINPolicy, nil
+		policy, err := findTLVTag(resp, 0x02)
+		if err != nil || len(policy) != 2 {
+			return 0, errors.New("get key info: invalid policy in response")
+		}
+		pp, ok := pinPolicyMapInv[policy[0]]
+		if !ok {
+			return 0, fmt.Errorf("get key info: unknown PIN policy 0x%x", policy[0])
+		}
+		return pp, nil
 	}
 	if !noMetadata(err) {
-		return 0, fmt.Errorf("get key info: %v", err)
+		return 0, fmt.Errorf("get key info: command failed: %v", err)
 	}
 	cert, err := ykAttest(yk.tx, slot)
 	if err != nil {
