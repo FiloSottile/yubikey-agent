@@ -32,6 +32,7 @@ import (
 	"crypto/mldsa"
 
 	"filippo.io/yubikey-agent/internal/fakeyk"
+	"filippo.io/yubikey-agent/internal/hwtest"
 	"filippo.io/yubikey-agent/internal/piv"
 	"filippo.io/yubikey-agent/internal/pivhybrid"
 	"filippo.io/yubikey-agent/internal/ssh"
@@ -54,9 +55,13 @@ import (
 type env struct {
 	t *testing.T
 
-	// card is the fake YubiKey, exposed for simulating physical actions
-	// (Unplug, Plug, SetTouch, Touches).
+	// card is the fake YubiKey in standalone fake tests, exposed for simulating
+	// physical actions (Unplug, Plug, SetTouch, Touches). Nil in hardware tests.
 	card *fakeyk.Card
+
+	// hw is the hwtest.Card for hardware tests (backed by a physical test key
+	// or its paired fake), or the zero value in standalone fake tests.
+	hw hwtest.Card
 
 	// agent is the Agent under test; tests talk to it via connect, keys, sign,
 	// and login.
@@ -557,7 +562,12 @@ var (
 	kindMLDSA44Ed25519Card = keyKind{"ssh-mldsa44-ed25519", piv.AlgorithmMLDSA44, storedEd25519, "ML-DSA-44"}
 )
 
-// touches returns the fake card's touch count, or 0 on real hardware.
+// unordered disables APDU exchange comparison for subsequent commands in
+// hardware tests, for use before spawning concurrent goroutines. No-op in
+// standalone fake tests.
+func (e *env) unordered() { e.hw.Unordered() }
+
+// touches returns the fake card's touch count, or 0 in hardware tests.
 func (e *env) touches() int {
 	if e.card == nil {
 		return 0

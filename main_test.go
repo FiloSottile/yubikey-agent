@@ -590,6 +590,7 @@ func TestConcurrent(t *testing.T) { eachFirmware(t, testConcurrent) }
 func testConcurrent(t *testing.T, e *env) {
 	keys := e.setup("hunter22")
 	key := keys[0]
+	e.unordered()
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {

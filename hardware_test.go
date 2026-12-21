@@ -126,8 +126,9 @@ func (b serialBackend) Connect(reader string, mode piv.ShareMode) (piv.Conn, err
 	return c, nil
 }
 
-// TestHardwareKeys runs hardwareTests against each connected test key,
-// overriding keyTouchPolicy to TouchPolicyNever so tests run unattended.
+// TestHardwareKeys runs hardwareTests against each connected test key and its
+// paired fake card via [hwtest.Key.Pair], overriding keyTouchPolicy to
+// TouchPolicyNever so tests run unattended.
 func TestHardwareKeys(t *testing.T) {
 	keyTouchPolicy = piv.TouchPolicyNever
 	defer func() { keyTouchPolicy = piv.TouchPolicyAlways }()
@@ -135,20 +136,23 @@ func TestHardwareKeys(t *testing.T) {
 	for _, k := range hwtest.Keys(t) {
 		for _, tt := range hardwareTests {
 			t.Run(k.String()+"/"+tt.name, func(t *testing.T) {
-				tt.test(t, hardwareEnv(t, k))
+				k.Pair(t, func(t *testing.T, c hwtest.Card) {
+					tt.test(t, hardwareEnv(t, k, c))
+				})
 			})
 		}
 	}
 }
 
-// hardwareEnv resets k and returns an env backed by it.
-func hardwareEnv(t *testing.T, k *hwtest.Key) *env {
-	k.Reset(t)
-	e := &env{t: t, version: k.Version, fips: k.FIPS, serial: k.Serial}
+// hardwareEnv returns an env backed by c (either k or its paired fake card).
+// e.card is left nil on both runs so tests behave identically on hardware and
+// on the paired fake.
+func hardwareEnv(t *testing.T, k *hwtest.Key, c hwtest.Card) *env {
+	e := &env{t: t, version: k.Version, fips: k.FIPS, serial: k.Serial, hw: c}
 	log.SetOutput(io.MultiWriter(t.Output(), logWriter{e}))
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	e.agent = &Agent{
-		client: piv.Client{Backend: serialBackend{k.Backend()}},
+		client: piv.Client{Backend: serialBackend{c.Backend}},
 		prompt: e.prompt,
 		notify: e.notify,
 	}
@@ -156,8 +160,9 @@ func hardwareEnv(t *testing.T, k *hwtest.Key) *env {
 	return e
 }
 
-// TestHardwareMulti runs multiTests with all connected test keys plugged in
-// simultaneously, skipping if fewer than two test keys are available.
+// TestHardwareMulti runs multiTests with all connected test keys (and their
+// paired fake cards via [hwtest.PairAll]) plugged in simultaneously, skipping
+// if fewer than two test keys are available.
 func TestHardwareMulti(t *testing.T) {
 	keyTouchPolicy = piv.TouchPolicyNever
 	defer func() { keyTouchPolicy = piv.TouchPolicyAlways }()
@@ -168,11 +173,13 @@ func TestHardwareMulti(t *testing.T) {
 	}
 	for _, tt := range multiTests {
 		t.Run(tt.name, func(t *testing.T) {
-			var es []*env
-			for _, k := range keys {
-				es = append(es, hardwareEnv(t, k))
-			}
-			tt.test(t, es)
+			hwtest.PairAll(t, keys, func(t *testing.T, cs []hwtest.Card) {
+				var es []*env
+				for i, k := range keys {
+					es = append(es, hardwareEnv(t, k, cs[i]))
+				}
+				tt.test(t, es)
+			})
 		})
 	}
 }
