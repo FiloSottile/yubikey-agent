@@ -18,8 +18,16 @@ import (
 
 // Exchanges records the command and response APDUs sent to a card.
 type Exchanges struct {
-	mu   sync.Mutex
-	list []exchange
+	mu      sync.Mutex
+	list    []exchange
+	stopped bool
+}
+
+// stop halts recording of subsequent APDU exchanges.
+func (x *Exchanges) stop() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.stopped = true
 }
 
 type exchange struct {
@@ -55,7 +63,9 @@ func (c *recorderConn) Transmit(cmd []byte) ([]byte, error) {
 	resp, err := c.Conn.Transmit(cmd)
 	c.x.mu.Lock()
 	defer c.x.mu.Unlock()
-	c.x.list = append(c.x.list, exchange{cmd: bytes.Clone(cmd), resp: bytes.Clone(resp), err: err})
+	if !c.x.stopped {
+		c.x.list = append(c.x.list, exchange{cmd: bytes.Clone(cmd), resp: bytes.Clone(resp), err: err})
+	}
 	return resp, err
 }
 

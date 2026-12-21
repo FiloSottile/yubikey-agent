@@ -20,7 +20,6 @@ import (
 	"runtime"
 	"testing"
 
-	"filippo.io/yubikey-agent/internal/fakeyk"
 	"filippo.io/yubikey-agent/internal/hwtest"
 )
 
@@ -29,51 +28,23 @@ func TestMain(m *testing.M) {
 }
 
 // TestHardwareClient runs clientTests against each connected hardware test key
-// and a matching fake card, verifying identical results and APDU exchanges via
-// [hwtest.Compare].
+// and its paired fake card via [hwtest.Key.Pair].
 func TestHardwareClient(t *testing.T) {
 	const macosPCSC = runtime.GOOS == "darwin"
 	for _, k := range hwtest.Keys(t) {
-		var fw *fakeyk.Firmware
-		for _, f := range fakeyk.Firmwares() {
-			if f.Version() == k.Version && f.FIPS() == k.FIPS {
-				fw = f
-			}
-		}
-		if fw == nil {
-			t.Errorf("%v: no fake has the firmware of the key", k)
-			continue
-		}
 		for _, tt := range clientTests {
 			t.Run(k.String()+"/"+tt.name, func(t *testing.T) {
-				var keyExchanges, fakeExchanges hwtest.Exchanges
-				onKey := t.Run("key", func(t *testing.T) {
-					k.Reset(t)
+				k.Pair(t, func(t *testing.T, c hwtest.Card) {
 					tt.test(t, target{
-						backend:   keyExchanges.Record(k.Backend()),
+						backend:   c.Backend,
 						reader:    k.Reader(),
 						version:   k.Version,
 						serial:    k.Serial,
 						fips:      k.FIPS,
 						macosPCSC: macosPCSC,
+						wait:      c.Sleep,
 					})
 				})
-				onFake := t.Run("fake", func(t *testing.T) {
-					tg := fakeTarget(t, fw, k.Serial)
-					tg.backend = fakeExchanges.Record(tg.backend)
-					tg.fips = k.FIPS
-					tg.macosPCSC = macosPCSC
-					// Disable touch-policy checks on the fake too so its APDU
-					// sequence matches the unattended hardware run.
-					tg.touches = nil
-					tt.test(t, tg)
-				})
-				if onKey != onFake {
-					t.Error("the fake doesn't behave like the key")
-				}
-				if err := hwtest.Compare(&keyExchanges, &fakeExchanges); err != nil {
-					t.Errorf("the fake doesn't answer like the key: %v", err)
-				}
 			})
 		}
 	}

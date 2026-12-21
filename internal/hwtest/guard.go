@@ -28,8 +28,9 @@
 // to this state if all tests pass; on failure it leaves them untouched and logs
 // the last observed PIN, PUK, and management key for debugging.
 //
-// Tests can also record APDU exchanges against both a real key and a fake key
-// and verify equivalence with [Compare].
+// Tests invoke [Key.Pair] (or [PairAll] for multi-key tests) to run the same
+// test against both hardware test keys and matching fake YubiKeys, failing if
+// test outcomes or APDU exchanges diverge (see [Compare]).
 package hwtest
 
 import (

@@ -37,8 +37,8 @@ import (
 	"filippo.io/yubikey-agent/internal/piv"
 )
 
-// target is a freshly reset YubiKey under test—either a fake card or, with the
-// "hardware" build tag, a physical test key.
+// target is a freshly reset YubiKey under test—either a standalone fake card
+// or, under the "hardware" build tag, a physical test key paired with its fake.
 type target struct {
 	backend   piv.Backend
 	reader    string
@@ -47,13 +47,14 @@ type target struct {
 	fips      bool
 	macosPCSC bool
 	// touches returns the number of touch prompts satisfied on the card.
-	// It is nil for physical test keys, which cannot be touched automatically.
+	// Nil in hardware tests (both the physical key and its paired fake), since
+	// physical keys cannot be touched automatically.
 	touches func() int
-	// setTouch controls whether touch prompts succeed on fake cards.
-	// Nil for physical test keys, which are never touched during tests.
+	// setTouch configures whether simulated touch prompts succeed on standalone
+	// fake cards. Nil in hardware tests, where touch prompts always fail.
 	setTouch func(bool)
-	// wait advances the fake card's clock. Nil for physical test keys, where
-	// sleep falls back to time.Sleep.
+	// wait advances time for the card (simulated clock on fake cards,
+	// time.Sleep on hardware). If nil, sleep falls back to time.Sleep.
 	wait func(time.Duration)
 }
 
