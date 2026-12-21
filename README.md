@@ -86,28 +86,20 @@ The post-quantum keys need `yubikey-agent` v0.2.0 or later.
 
 #### Homebrew
 
-On Debian or Ubuntu:
+On non-rolling systemd distributions, we recommend [Homebrew](https://docs.brew.sh/Homebrew-on-Linux).
 
 ```
-sudo apt install pcscd libccid pinentry-gnome3
-```
+sudo apt install pcscd libccid pinentry-gnome3 # Debian / Ubuntu
+sudo dnf install pcsc-lite pcsc-lite-ccid pinentry-gnome3 # Fedora
 
-On Fedora:
-
-```
-sudo dnf install pcsc-lite pcsc-lite-ccid pinentry-gnome3
-```
-
-Then enable `pcscd` and install `yubikey-agent` with [Homebrew](https://docs.brew.sh/Homebrew-on-Linux):
-
-```
 sudo systemctl enable --now pcscd.socket
+
 brew install yubikey-agent
 brew services start yubikey-agent
 yubikey-agent -setup # generate new keys on the YubiKey
 ```
 
-Add this line to your `~/.bashrc` or `~/.zshrc` and restart the shell:
+Then add the following line to your `~/.bashrc` or `~/.zshrc` and restart the shell.
 
 ```
 export SSH_AUTH_SOCK="$(brew --prefix)/var/run/yubikey-agent.sock"
