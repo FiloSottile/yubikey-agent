@@ -84,6 +84,39 @@ export SSH_AUTH_SOCK="$(brew --prefix)/var/run/yubikey-agent.sock"
 Distribution packages can lag behind releases.
 The post-quantum keys need `yubikey-agent` v0.2.0 or later.
 
+#### Homebrew
+
+On systemd-based distributions without an up-to-date package, you can use
+[Homebrew](https://docs.brew.sh/Homebrew-on-Linux). It provides
+a systemd user service without requiring a build from source.
+
+First, install your distribution's `pcscd` and CCID driver and enable socket
+activation. For example, on Debian and Ubuntu:
+
+```
+sudo apt install pcscd libccid pinentry-gnome3
+sudo systemctl enable --now pcscd.socket
+```
+
+Your user needs permission to access `pcscd` (usually granted to active
+local sessions) and a working `pinentry` in the service's `PATH`.
+Homebrew's `pcsc-lite` must be `2.5.5_1` or later to use the system `pcscd`.
+
+Run the following as your regular user:
+
+```
+brew install yubikey-agent
+brew list --versions pcsc-lite # check for 2.5.5_1 or later
+brew services start yubikey-agent
+yubikey-agent -setup # generate new keys on the YubiKey
+```
+
+Add the following line to your `~/.bashrc` or `~/.zshrc` and restart the shell.
+
+```
+export SSH_AUTH_SOCK="$(brew --prefix)/var/run/yubikey-agent.sock"
+```
+
 #### NixOS / nixpkgs
 
 On NixOS, add this to your `/etc/nixos/configuration.nix`:
