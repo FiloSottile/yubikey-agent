@@ -1271,7 +1271,7 @@ func testBlockedPIN(t *testing.T, tg target) {
 // testManagementKeyStored verifies ManagementKeyStored, SetManagementKeyStored,
 // and the raw 0x5FFF00 pivman data object format expected by YubiKey Manager.
 func testManagementKeyStored(t *testing.T, tg target) {
-	yk, c := tg.shared(t)
+	yk, _ := tg.shared(t)
 	if serial, err := yk.Serial(); err != nil || serial != tg.serial {
 		t.Fatalf("Serial() = %d, %v, want %d", serial, err, tg.serial)
 	}
@@ -1292,7 +1292,7 @@ func testManagementKeyStored(t *testing.T, tg target) {
 
 	// Verify the flag and raw object persist across reconnects.
 	yk.Close()
-	yk, c = tg.shared(t)
+	yk, c := tg.shared(t)
 	if serial, err := yk.Serial(); err != nil || serial != tg.serial {
 		t.Fatalf("Serial() = %d, %v, want %d", serial, err, tg.serial)
 	}

@@ -634,7 +634,11 @@ func (c *Card) touchIsCached(key byte, s *slot) (bool, error) {
 func publicKeyData(key crypto.PublicKey) []byte {
 	switch k := key.(type) {
 	case *ecdsa.PublicKey:
-		return encodeTLV(0x86, elliptic.Marshal(k.Curve, k.X, k.Y))
+		b, err := k.Bytes()
+		if err != nil {
+			panic(err)
+		}
+		return encodeTLV(0x86, b)
 	case ed25519.PublicKey:
 		return encodeTLV(0x86, k)
 	case *ecdh.PublicKey:

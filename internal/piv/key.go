@@ -235,11 +235,6 @@ var touchPolicyMapInv = map[byte]TouchPolicy{
 	0x03: TouchPolicyCached,
 }
 
-var originMap = map[Origin]byte{
-	OriginGenerated: 0x01,
-	OriginImported:  0x02,
-}
-
 var originMapInv = map[byte]Origin{
 	0x01: OriginGenerated,
 	0x02: OriginImported,
@@ -1065,22 +1060,11 @@ func decodeECPublic(b []byte, curve elliptic.Curve) (*ecdsa.PublicKey, error) {
 		return nil, fmt.Errorf("unmarshal points: %v", err)
 	}
 	// https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-73-4.pdf#page=96
-	size := curve.Params().BitSize / 8
-	if len(p) != (size*2)+1 {
-		return nil, fmt.Errorf("unexpected points length: %d", len(p))
+	pub, err := ecdsa.ParseUncompressedPublicKey(curve, p)
+	if err != nil {
+		return nil, fmt.Errorf("parsing point: %v", err)
 	}
-	// Are points uncompressed?
-	if p[0] != 0x04 {
-		return nil, fmt.Errorf("points were not uncompressed")
-	}
-	p = p[1:]
-	var x, y big.Int
-	x.SetBytes(p[:size])
-	y.SetBytes(p[size:])
-	if !curve.IsOnCurve(&x, &y) {
-		return nil, fmt.Errorf("resulting points are not on curve")
-	}
-	return &ecdsa.PublicKey{Curve: curve, X: &x, Y: &y}, nil
+	return pub, nil
 }
 
 func decodeEd25519Public(b []byte) (ed25519.PublicKey, error) {
