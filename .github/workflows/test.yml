@@ -1,0 +1,58 @@
+name: Go tests
+on:
+  push:
+  pull_request:
+  schedule: # daily at 09:42 UTC
+    - cron: '42 9 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev
+      - run: go test -race ./...
+      # Hardware tests require physical YubiKeys, so only vet them in CI.
+      - run: go vet -tags hardware ./...
+  staticcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: geomys/sandboxed-step@v1.2.2
+        with:
+          run: |
+            sudo apt-get update && sudo apt-get install -y libpcsclite-dev
+            go run honnef.co/go/tools/cmd/staticcheck@latest -tags hardware ./...
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: geomys/sandboxed-step@v1.2.2
+        with:
+          run: |
+            sudo apt-get update && sudo apt-get install -y libpcsclite-dev
+            go run golang.org/x/vuln/cmd/govulncheck@latest ./...
