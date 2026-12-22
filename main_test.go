@@ -9,8 +9,11 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"debug/buildinfo"
 	"errors"
 	"fmt"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +27,33 @@ import (
 	"filippo.io/yubikey-agent/internal/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
+
+func TestVersion(t *testing.T) {
+	for _, version := range []string{"", "v1.2.3-packaged"} {
+		bin := filepath.Join(t.TempDir(), "yubikey-agent")
+		args := []string{"build", "-o", bin}
+		if version != "" {
+			args = append(args, "-ldflags", "-X main.Version="+version)
+		}
+		if out, err := exec.Command("go", args...).CombinedOutput(); err != nil {
+			t.Fatalf("go build: %v\n%s", err, out)
+		}
+		if version == "" {
+			info, err := buildinfo.ReadFile(bin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			version = info.Main.Version
+		}
+		var stderr bytes.Buffer
+		cmd := exec.Command(bin, "-version")
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil || string(out) != version+"\n" || stderr.Len() != 0 {
+			t.Errorf("-version: stdout %q, stderr %q, err %v; want %q on stdout only and success", out, stderr.String(), err, version+"\n")
+		}
+	}
+}
 
 // otherKey generates a random SSH public key not present on any YubiKey.
 func otherKey(t *testing.T) ssh.PublicKey {
