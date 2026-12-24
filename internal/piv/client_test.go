@@ -98,6 +98,7 @@ var clientTests = []struct {
 	{"ManagementKeyStored", testManagementKeyStored},
 	{"PINRetries", testPINRetries},
 	{"DefaultPIN", testDefaultPIN},
+	{"ShortPUK", testShortPUK},
 	{"Objects", testObjects},
 	{"DeleteObject", testDeleteObject},
 	{"InvalidCertificate", testInvalidCertificate},
@@ -1365,6 +1366,29 @@ func testDefaultPIN(t *testing.T, tg target) {
 		t.Fatal(err)
 	}
 	want("with the default PIN and PUK again", true, true)
+}
+
+// testShortPUK verifies that a six-character PUK can be set and then used to
+// unblock the PIN, except on 5.7 FIPS, which requires eight characters.
+func testShortPUK(t *testing.T, tg target) {
+	yk := tg.open(t)
+	puk := "654321"
+	err := yk.SetPUK(piv.DefaultPUK, puk)
+	if tg.fips57() {
+		if !errors.Is(err, piv.ErrConditionsNotSatisfied) {
+			t.Errorf("SetPUK with six characters: %v, want ErrConditionsNotSatisfied", err)
+		}
+		// The refused change leaves the old PUK in place.
+		puk = piv.DefaultPUK
+	} else if err != nil {
+		t.Fatalf("SetPUK with six characters: %v", err)
+	}
+	if err := yk.Unblock(puk, testPIN); err != nil {
+		t.Fatalf("Unblock: %v", err)
+	}
+	if err := yk.VerifyPIN(testPIN); err != nil {
+		t.Errorf("VerifyPIN with the PIN set by Unblock: %v", err)
+	}
 }
 
 // testPINRetries verifies that PINRetries reports remaining tries even while

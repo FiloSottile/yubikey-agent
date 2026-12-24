@@ -404,9 +404,6 @@ func (c *Card) changeReference(p1, p2 byte, data []byte) ([]byte, uint16, error)
 	if c.pinRejected(new) {
 		return nil, swConditionsNotMet, nil
 	}
-	if p2 == keyPUK && bytes.IndexByte(new[:], 0xff) != -1 {
-		return nil, 0, notModeled("CHANGE REFERENCE DATA with a PUK of less than eight characters")
-	}
 	*ref = new
 	*tries = maxTries
 	return nil, swOK, nil
