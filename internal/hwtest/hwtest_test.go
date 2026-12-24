@@ -248,10 +248,11 @@ func TestEnumerate(t *testing.T) {
 	b := fakeyk.NewTest(t, fakeyk.Firmware571, testKey+1)
 	c := fakeyk.NewTest(t, fakeyk.Firmware543FIPS, testKey+2)
 	d := fakeyk.NewTest(t, fakeyk.Firmware574FIPS, testKey+3)
+	e := fakeyk.NewTest(t, fakeyk.Firmware543, testKey+4)
 	other := fakeyk.NewTest(t, fakeyk.Firmware571, otherKey)
-	allowed := []uint32{testKey, testKey + 1, testKey + 2, testKey + 3}
+	allowed := []uint32{testKey, testKey + 1, testKey + 2, testKey + 3, testKey + 4}
 
-	keys, err := enumerate(fakeyk.NewBackend(a, b, c, d), allowed)
+	keys, err := enumerate(fakeyk.NewBackend(a, b, c, d, e), allowed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,6 +264,7 @@ func TestEnumerate(t *testing.T) {
 		{"5.7.1 #11111112", false},
 		{"5.4.3 FIPS #11111113", true},
 		{"5.7.4 FIPS #11111114", true},
+		{"5.4.3 #11111115", false},
 	}
 	if len(keys) != len(want) {
 		t.Fatalf("enumerate() = %v, want %d keys", keys, len(want))
@@ -286,7 +288,7 @@ func TestEnumerate(t *testing.T) {
 	if keys, err := enumerate(fakeyk.NewBackend(), allowed); err != nil || len(keys) != 0 {
 		t.Errorf("enumerate() with no cards = %v, %v", keys, err)
 	}
-	for _, card := range []*fakeyk.Card{a, b, c, d, other} {
+	for _, card := range []*fakeyk.Card{a, b, c, d, e, other} {
 		untouched(t, card)
 	}
 }

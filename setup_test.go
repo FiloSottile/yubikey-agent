@@ -1640,8 +1640,8 @@ func testSetupManagementKey(t *testing.T, e *env) {
 	if _, err := c.Transmit(selectPIV); err != nil {
 		t.Fatal(err)
 	}
-	// Use 3DES for age-plugin-yubikey compatibility on 4.3.7, 5.4.3 FIPS,
-	// and 5.7.1. Firmware 5.7.4 FIPS and YubiKey 6 use AES-192 instead.
+	// Use 3DES for age-plugin-yubikey compatibility on 4.3.7, 5.4.3 (FIPS or
+	// not), and 5.7.1. Firmware 5.7.4 FIPS and YubiKey 6 use AES-192 instead.
 	alg, name := byte(0x03), "Triple DES"
 	if !e.tdes() {
 		alg, name = 0x0a, "AES-192"

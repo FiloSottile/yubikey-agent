@@ -164,6 +164,25 @@ var (
 		storage:               51193,
 		fragileObject:         2805,
 	}
+	// Firmware543 models a YubiKey 5 NFC with FIDO and CCID enabled.
+	Firmware543 = &Firmware{
+		version:              [3]byte{5, 4, 3},
+		formFactor:           0x01,
+		attestationCA:        true,
+		chunk:                256,
+		moreZero:             true,
+		serialInPIV:          true,
+		metadata:             true,
+		aesManagementKey:     true,
+		tdesManagementKey:    true,
+		defaultManagementAlg: alg3DES,
+		pinPolicyNever:       true,
+		logout:               true,
+		wrongPINForgets:      true,
+		commandsAgePIN:       true,
+		maxCommand:           3072,
+		storage:              51193,
+	}
 	// Firmware543FIPS models a YubiKey 5C Nano FIPS with OTP enabled.
 	Firmware543FIPS = &Firmware{
 		version:              [3]byte{5, 4, 3},
@@ -258,7 +277,7 @@ var Firmware437NotSupported = func() *Firmware {
 
 // Firmwares returns all supported firmware profiles.
 func Firmwares() []*Firmware {
-	return []*Firmware{Firmware437, Firmware543FIPS, Firmware571, Firmware574FIPS, Firmware600Beta}
+	return []*Firmware{Firmware437, Firmware543, Firmware543FIPS, Firmware571, Firmware574FIPS, Firmware600Beta}
 }
 
 // FIPS reports whether this is a FIPS firmware profile.
