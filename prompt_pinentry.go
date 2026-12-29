@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -22,7 +23,7 @@ import (
 	"github.com/twpayne/go-pinentry-minimal/pinentry"
 )
 
-func getPIN(serial uint32, retries int, wrong bool) (string, error) {
+func getPIN(conn net.Conn, serial uint32, retries int, wrong bool) (string, error) {
 	desc := fmt.Sprintf("YubiKey serial number: %d", serial)
 	if retries >= 0 {
 		desc += fmt.Sprintf(" (%d tries remaining)", retries)
@@ -41,7 +42,7 @@ func getPIN(serial uint32, retries int, wrong bool) (string, error) {
 	if wrong {
 		options = append(options, pinentry.WithError("Wrong PIN, try again."))
 	}
-	if env := sessionDisplay(); env != nil {
+	if env := promptDisplay(conn); env != nil {
 		options = append(options, pinentry.WithProcess(&pinentryProcess{env: env}))
 	}
 	client, err := pinentry.NewClient(options...)
@@ -54,32 +55,41 @@ func getPIN(serial uint32, retries int, wrong bool) (string, error) {
 	return pin, err
 }
 
-// sessionDisplay fetches DISPLAY, WAYLAND_DISPLAY, and XAUTHORITY from the
-// systemd user session when the agent itself was started without a display
-// (for example, as a systemd user service started before the desktop session).
-// Without them, pinentry falls back to a nonexistent TTY and fails.
-func sessionDisplay() []string {
-	if os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" {
+// promptDisplay returns the display variables of the systemd user session, or
+// else of the SSH client, if the agent was started without a display.
+func promptDisplay(conn net.Conn) []string {
+	if displayVars(os.Environ()) != nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "systemctl", "--user", "show-environment").Output()
-	if err != nil {
-		return nil
+	out, _ := exec.CommandContext(ctx, "systemctl", "--user", "show-environment").Output()
+	if env := displayVars(strings.Split(string(out), "\n")); env != nil {
+		return env
 	}
+	return displayVars(clientEnviron(conn))
+}
+
+// displayVars returns the display variables in environ, or nil if it has none.
+func displayVars(environ []string) []string {
 	var env []string
-	for line := range strings.Lines(string(out)) {
-		name, value, ok := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
-		// Skip ANSI-C quoted values ($'...'), which systemctl emits for
-		// special characters and would need shell unescaping.
-		if !ok || value == "" || strings.HasPrefix(value, "$'") {
+	var found bool
+	for _, kv := range environ {
+		name, value, _ := strings.Cut(kv, "=")
+		// Skip $'...' values, which systemctl quotes for the shell.
+		if value == "" || strings.HasPrefix(value, "$'") {
 			continue
 		}
 		switch name {
-		case "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY":
-			env = append(env, name+"="+value)
+		case "DISPLAY", "WAYLAND_DISPLAY":
+			found = true
+			env = append(env, kv)
+		case "XAUTHORITY":
+			env = append(env, kv)
 		}
+	}
+	if !found {
+		return nil
 	}
 	return env
 }

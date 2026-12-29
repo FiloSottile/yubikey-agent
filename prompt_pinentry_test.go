@@ -75,7 +75,7 @@ func TestPinentryDisplay(t *testing.T) {
 	}
 	want := func(what, want string) {
 		t.Helper()
-		got, err := getPIN(12345678, 3, false)
+		got, err := getPIN(nil, 12345678, 3, false)
 		if err != nil {
 			t.Fatalf("%s: %v", what, err)
 		}

@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os/exec"
 	"text/template"
 )
@@ -30,7 +31,7 @@ app.displayDialog(
     hiddenAnswer: true,
 })`))
 
-func getPIN(serial uint32, retries int, wrong bool) (string, error) {
+func getPIN(_ net.Conn, serial uint32, retries int, wrong bool) (string, error) {
 	script := new(bytes.Buffer)
 	if err := scriptTemplate.Execute(script, map[string]interface{}{
 		"Serial": serial, "Tries": retries, "Wrong": wrong,

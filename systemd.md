@@ -42,3 +42,8 @@ Finally, add the following line to your shell profile and restart it.
 ```
 export SSH_AUTH_SOCK="${XDG_RUNTIME_DIR}/yubikey-agent/yubikey-agent.sock"
 ```
+
+(If the PIN prompt fails with an `isatty` or `Inappropriate ioctl for device`
+error, make sure you have a graphical `pinentry`, and run
+`systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY`
+when your desktop starts.)

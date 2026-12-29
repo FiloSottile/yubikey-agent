@@ -186,9 +186,19 @@ var _ agent.ExtendedAgent = &Agent{}
 
 func (a *Agent) serveConn(c net.Conn) {
 	defer c.Close()
-	if err := agent.ServeAgent(a, c); err != io.EOF {
+	if err := agent.ServeAgent(&connAgent{a, c}, c); err != io.EOF {
 		log.Println("Agent client connection ended with error:", err)
 	}
+}
+
+// connAgent passes the client connection to signing requests.
+type connAgent struct {
+	*Agent
+	conn net.Conn
+}
+
+func (a *connAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
+	return a.signWithFlags(a.conn, key, data, flags)
 }
 
 // errNoYubiKey is returned when no smart card readers are present.
@@ -344,11 +354,11 @@ func (a *Agent) Close() error {
 	return err
 }
 
-func (a *Agent) getPIN(c *card, retries int) (string, error) {
+func (a *Agent) getPIN(conn net.Conn, c *card, retries int) (string, error) {
 	if a.prompt != nil {
 		return a.prompt(c.serial, retries, a.wrongPIN[c.serial])
 	}
-	return getPIN(c.serial, retries, a.wrongPIN[c.serial])
+	return getPIN(conn, c.serial, retries, a.wrongPIN[c.serial])
 }
 
 // List returns the SSH public keys from all connected YubiKeys, ordered by
@@ -634,14 +644,14 @@ func lookup(yk *piv.YubiKey, key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPol
 // It tries the card from a.owners first to avoid scanning every reader on the
 // common path, then falls back to all current readers in case the YubiKey was
 // plugged in since the last List or moved to another reader.
-func (a *Agent) unlock(key ssh.PublicKey) (*card, ssh.AlgorithmSigner, piv.PINPolicy, error) {
+func (a *Agent) unlock(conn net.Conn, key ssh.PublicKey) (*card, ssh.AlgorithmSigner, piv.PINPolicy, error) {
 	// Per-reader failures where key might still live on another reader.
 	skip := func(err error) bool {
 		return errors.Is(err, errNoMatch) || errors.Is(err, errUnreachable)
 	}
 	hint := a.cards[a.owners[string(key.Marshal())]]
 	if hint != nil {
-		s, policy, err := a.unlockCard(hint, key)
+		s, policy, err := a.unlockCard(conn, hint, key)
 		if !skip(err) {
 			return hint, s, policy, err
 		}
@@ -657,7 +667,7 @@ func (a *Agent) unlock(key ssh.PublicKey) (*card, ssh.AlgorithmSigner, piv.PINPo
 		if hint != nil && c.reader == hint.reader {
 			continue
 		}
-		s, policy, err := a.unlockCard(c, key)
+		s, policy, err := a.unlockCard(conn, c, key)
 		if !skip(err) {
 			return c, s, policy, err
 		}
@@ -672,7 +682,7 @@ func (a *Agent) unlock(key ssh.PublicKey) (*card, ssh.AlgorithmSigner, piv.PINPo
 //
 // Wrong PINs are retried within the same call until verification succeeds,
 // the user cancels, the PIN becomes blocked, or the same wrong PIN is repeated.
-func (a *Agent) unlockCard(c *card, key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, error) {
+func (a *Agent) unlockCard(conn net.Conn, c *card, key ssh.PublicKey) (ssh.AlgorithmSigner, piv.PINPolicy, error) {
 	st, err := a.begin(c)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: %w", errUnreachable, err)
@@ -699,7 +709,7 @@ func (a *Agent) unlockCard(c *card, key ssh.PublicKey) (ssh.AlgorithmSigner, piv
 		if retries == 0 {
 			return nil, 0, a.pinBlocked()
 		}
-		pin, err := a.getPIN(c, retries)
+		pin, err := a.getPIN(conn, c, retries)
 		if err != nil {
 			return nil, 0, fmt.Errorf("pin prompt: %v", err)
 		}
@@ -779,9 +789,13 @@ func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 }
 
 func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
+	return a.signWithFlags(nil, key, data, flags)
+}
+
+func (a *Agent) signWithFlags(conn net.Conn, key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	c, s, policy, err := a.unlock(key)
+	c, s, policy, err := a.unlock(conn, key)
 	if err != nil {
 		return nil, err
 	}
