@@ -37,6 +37,7 @@ Similarly, don't use `ssh-copy-id` which does exactly that.
 
 If you have a YubiKey 6, `yubikey-agent` will generate:
 
+* an `ssh-mldsa87-p384` key with the ML-DSA-87 half in hardware (compatible with OpenSSH 10.7+)
 * an `ssh-mldsa44-ed25519` key with the ML-DSA-44 half in hardware (compatible with OpenSSH 10.6+)
 * an `ecdsa-sha2-nistp384` key in hardware (widely compatible, not post-quantum)
 

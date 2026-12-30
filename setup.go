@@ -10,7 +10,9 @@ import (
 	"bytes"
 	"cmp"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
@@ -238,8 +240,7 @@ func newKeySet(keys []*cardKey) *keySet {
 //
 // Setup provisions:
 //   - ssh-mldsa44-ed25519 (if the YubiKey supports Ed25519 or ML-DSA-44)
-//   - ssh-mldsa87-p384 (unless the YubiKey supports ML-DSA natively, in which
-//     case ssh-mldsa44-ed25519 already has its PQ component in hardware)
+//   - ssh-mldsa87-p384 (if the YubiKey supports P384 or ML-DSA-87)
 //   - ecdsa-sha2-nistp384
 //   - when weak is true: ssh-ed25519, or ecdsa-sha2-nistp256 if Ed25519 is
 //     unsupported (an existing slot 9a key from an older setup counts)
@@ -252,7 +253,7 @@ func (s *keySet) next(weak bool) string {
 	// lets newKeySet infer lack of support without a PIN.
 	case missing(ssh.KeyAlgoMLDSA44Ed25519):
 		return ssh.KeyAlgoMLDSA44Ed25519
-	case !s.mldsa && missing(ssh.KeyAlgoMLDSA87P384):
+	case missing(ssh.KeyAlgoMLDSA87P384):
 		return ssh.KeyAlgoMLDSA87P384
 	case missing(ssh.KeyAlgoECDSA384):
 		return ssh.KeyAlgoECDSA384
@@ -404,17 +405,18 @@ func printKeys(out, keyOut io.Writer, keys []*cardKey) {
 		}
 		switch keyType {
 		case ssh.KeyAlgoMLDSA87P384:
-			if otherHybrid {
-				fmt.Fprintln(out, "A post-quantum hybrid key, with a stronger hardware-protected half (OpenSSH 10.7+):")
+			if _, ok := k.cert.PublicKey.(*mldsa.PublicKey); ok {
+				fmt.Fprintln(out, "A post-quantum hybrid key, with a ML-DSA hardware-protected half (OpenSSH 10.7+):")
+			} else if otherHybrid {
+				fmt.Fprintln(out, "A post-quantum hybrid key, with a P384 hardware-protected half (OpenSSH 10.7+):")
 			} else {
 				fmt.Fprintln(out, "A post-quantum hybrid key (OpenSSH 10.7+):")
 			}
 		case ssh.KeyAlgoMLDSA44Ed25519:
 			if _, ok := k.cert.PublicKey.(*mldsa.PublicKey); ok {
-				// The ML-DSA half is in hardware (so we did not generate the mldsa87-p384 one).
-				fmt.Fprintln(out, "A post-quantum key (OpenSSH 10.6+):")
+				fmt.Fprintln(out, "A post-quantum hybrid key, with a ML-DSA hardware-protected half (OpenSSH 10.6+):")
 			} else {
-				fmt.Fprintln(out, "A post-quantum hybrid key, with a weak hardware-protected half (OpenSSH 10.6+):")
+				fmt.Fprintln(out, "A post-quantum hybrid key, with a Ed25519 (weak) hardware-protected half (OpenSSH 10.6+):")
 			}
 		case ssh.KeyAlgoECDSA384:
 			fmt.Fprintln(out, "A P-384 key, for servers that don't support post-quantum keys:")
@@ -733,11 +735,16 @@ func newStoredEd25519() (crypto.Signer, error) {
 	return key, err
 }
 
+func newStoredECDSA384() (crypto.Signer, error) {
+	return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+}
+
 // keyLayouts maps each SSH key type supported by setup to its candidate
 // layouts in preference order (putting ML-DSA in the slot when the YubiKey
 // supports it, and falling back to storing it in piv-data).
 var keyLayouts = map[string][]keyLayout{
 	ssh.KeyAlgoMLDSA87P384: {
+		{piv.AlgorithmMLDSA87, newStoredECDSA384},
 		{piv.AlgorithmEC384, newStoredMLDSA(mldsa.MLDSA87())},
 	},
 	ssh.KeyAlgoMLDSA44Ed25519: {
