@@ -551,6 +551,10 @@ func storedEd25519() (crypto.Signer, error) {
 	return key, err
 }
 
+func storedECDSA384() (crypto.Signer, error) {
+	return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+}
+
 var (
 	kindP256    = keyKind{"ecdsa-sha2-nistp256", piv.AlgorithmEC256, nil, "P-256"}
 	kindP384    = keyKind{"ecdsa-sha2-nistp384", piv.AlgorithmEC384, nil, "P-384"}
@@ -558,7 +562,8 @@ var (
 	// Hybrids with the traditional key in the slot.
 	kindMLDSA87P384    = keyKind{"ssh-mldsa87-p384", piv.AlgorithmEC384, storedMLDSA(mldsa.MLDSA87()), "P-384"}
 	kindMLDSA44Ed25519 = keyKind{"ssh-mldsa44-ed25519", piv.AlgorithmEd25519, storedMLDSA(mldsa.MLDSA44()), "Ed25519"}
-	// Hybrid with the ML-DSA key in the slot.
+	// Hybrids with the ML-DSA key in the slot.
+	kindMLDSA87P384Card    = keyKind{"ssh-mldsa87-p384", piv.AlgorithmMLDSA87, storedECDSA384, "ML-DSA-87"}
 	kindMLDSA44Ed25519Card = keyKind{"ssh-mldsa44-ed25519", piv.AlgorithmMLDSA44, storedEd25519, "ML-DSA-44"}
 )
 
@@ -588,7 +593,7 @@ func (e *env) touchesPerSignature() int {
 func (e *env) hybrids() []keyKind {
 	var kinds []keyKind
 	if e.mldsa() {
-		kinds = append(kinds, kindMLDSA44Ed25519Card)
+		kinds = append(kinds, kindMLDSA44Ed25519Card, kindMLDSA87P384Card)
 	}
 	if e.ed25519() {
 		kinds = append(kinds, kindMLDSA44Ed25519)
@@ -832,10 +837,7 @@ func (e *env) setup(pin string) []ssh.PublicKey {
 // defaultTypes returns the SSH key types setup provisions by default for this
 // firmware, strongest first.
 func (e *env) defaultTypes() []string {
-	switch {
-	case e.mldsa():
-		return []string{ssh.KeyAlgoMLDSA44Ed25519, ssh.KeyAlgoECDSA384}
-	case e.ed25519():
+	if e.ed25519() {
 		return []string{ssh.KeyAlgoMLDSA87P384, ssh.KeyAlgoMLDSA44Ed25519, ssh.KeyAlgoECDSA384}
 	}
 	return []string{ssh.KeyAlgoMLDSA87P384, ssh.KeyAlgoECDSA384}

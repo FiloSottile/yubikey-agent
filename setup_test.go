@@ -1757,8 +1757,8 @@ func testMakeKey(t *testing.T, e *env) {
 		if len(cert.Signature) != 0 {
 			t.Errorf("the certificate of the %s key is signed", keyType)
 		}
-		// On firmware with ML-DSA, ML-DSA-44 should be the slot key.
-		if _, inSlot := cert.PublicKey.(*mldsa.PublicKey); inSlot != (e.mldsa() && keyType == ssh.KeyAlgoMLDSA44Ed25519) {
+		// On firmware with ML-DSA, the ML-DSA half of hybrids should be the slot key.
+		if _, inSlot := cert.PublicKey.(*mldsa.PublicKey); inSlot != (e.mldsa() && strings.Contains(keyType, "mldsa")) {
 			t.Errorf("the %s key has a %T in the slot", keyType, cert.PublicKey)
 		}
 		made = append(made, key)

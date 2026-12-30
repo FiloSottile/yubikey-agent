@@ -256,11 +256,15 @@ func TestStoredKeyTypes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
 		type key interface {
 			Public() crypto.PublicKey
 			Equal(crypto.PrivateKey) bool
 		}
-		for i, key := range []key{mldsaKey(t, mldsa.MLDSA44()), mldsaKey(t, mldsa.MLDSA65()), mldsaKey(t, mldsa.MLDSA87()), ed} {
+		for i, key := range []key{mldsaKey(t, mldsa.MLDSA44()), mldsaKey(t, mldsa.MLDSA65()), mldsaKey(t, mldsa.MLDSA87()), ed, p384} {
 			s := slot(t, 0x82+uint32(i))
 			slotKey := generate(t, yk, s, piv.PINPolicyOnce)
 			if err := SetStoredKey(yk, mk, s, slotKey, piv.PINPolicyOnce, key); err != nil {
