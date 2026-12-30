@@ -17,7 +17,9 @@ package pivhybrid
 import (
 	"bytes"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -34,8 +36,12 @@ var extensionOID = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 64829, 3, 1}
 
 // Extension returns the critical X.509 extension carrying the stored public key.
 func Extension(stored crypto.PublicKey) (pkix.Extension, error) {
-	switch stored.(type) {
+	switch stored := stored.(type) {
 	case *mldsa.PublicKey, ed25519.PublicKey:
+	case *ecdsa.PublicKey:
+		if stored.Curve != elliptic.P384() {
+			return pkix.Extension{}, fmt.Errorf("pivhybrid: unsupported stored key curve %s", stored.Curve.Params().Name)
+		}
 	default:
 		return pkix.Extension{}, fmt.Errorf("pivhybrid: unsupported stored key type %T", stored)
 	}
@@ -60,9 +66,13 @@ func StoredPublicKey(cert *x509.Certificate) (crypto.PublicKey, error) {
 		if err != nil {
 			return nil, fmt.Errorf("pivhybrid: invalid certificate extension: %w", err)
 		}
-		switch stored.(type) {
+		switch stored := stored.(type) {
 		case *mldsa.PublicKey, ed25519.PublicKey:
 			return stored, nil
+		case *ecdsa.PublicKey:
+			if stored.Curve == elliptic.P384() {
+				return stored, nil
+			}
 		}
 		return nil, fmt.Errorf("pivhybrid: unsupported stored key type %T", stored)
 	}
@@ -78,13 +88,18 @@ func sealed(policy piv.PINPolicy) bool {
 // requires PIN verification. Callers should write the slot certificate after
 // SetStoredKey succeeds.
 func SetStoredKey(yk *piv.YubiKey, managementKey []byte, slot piv.Slot, slotKey crypto.PublicKey, policy piv.PINPolicy, key crypto.PrivateKey) error {
-	switch key.(type) {
+	switch key := key.(type) {
 	case *mldsa.PrivateKey, ed25519.PrivateKey:
+	case *ecdsa.PrivateKey:
+		if key.Curve != elliptic.P384() {
+			return fmt.Errorf("pivhybrid: unsupported stored key curve %s", key.Curve.Params().Name)
+		}
 	default:
 		return fmt.Errorf("pivhybrid: unsupported stored key type %T", key)
 	}
 	// For ML-DSA and Ed25519, MarshalPKCS8PrivateKey emits a OneAsymmetricKey v1
-	// seed with no attributes, matching the piv-hybrid specification.
+	// seed with no attributes, matching the piv-hybrid specification. For ECDSA,
+	// which has no seed form, the v1 private key is an RFC 5915 ECPrivateKey.
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		return fmt.Errorf("pivhybrid: %w", err)
@@ -119,6 +134,8 @@ func StoredKey(yk *piv.YubiKey, slot piv.Slot, cert *x509.Certificate, policy pi
 	case *mldsa.PrivateKey:
 		public = key.PublicKey()
 	case ed25519.PrivateKey:
+		public = key.Public()
+	case *ecdsa.PrivateKey:
 		public = key.Public()
 	default:
 		return nil, fmt.Errorf("pivhybrid: unsupported stored key type %T", key)

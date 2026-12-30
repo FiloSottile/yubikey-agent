@@ -168,6 +168,16 @@ func (s *hybridSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm 
 			return nil, errors.New("neither key of the hybrid is an ML-DSA key")
 		}
 		traditional = ed25519.Sign(stored, message)
+	case *ecdsa.PrivateKey:
+		if traditional != nil {
+			return nil, errors.New("neither key of the hybrid is an ML-DSA key")
+		}
+		h := sha512.Sum384(message)
+		r, sv, err := ecdsa.Sign(rand, stored, h[:])
+		if err != nil {
+			return nil, err
+		}
+		traditional = ssh.Marshal(struct{ R, S *big.Int }{r, sv})
 	default:
 		return nil, fmt.Errorf("unsupported stored key type %T", stored)
 	}
