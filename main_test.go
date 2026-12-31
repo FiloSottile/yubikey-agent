@@ -188,7 +188,7 @@ func testListBroken(t *testing.T, e *env) {
 }
 
 // TestSign verifies that signing prompts for the PIN once, requires a touch
-// per signature, and rejects unknown keys without requesting a touch.
+// per signature once the previous touch has run out, and rejects unknown keys without requesting a touch.
 func TestSign(t *testing.T) { eachFirmware(t, testSign) }
 
 func testSign(t *testing.T, e *env) {
@@ -429,6 +429,35 @@ func TestUntouched(t *testing.T) {
 	})
 }
 
+// TestTouchCached verifies that keys made by setup accept further signatures
+// without a touch while the last touch is cached, and need a new one after.
+func TestTouchCached(t *testing.T) {
+	eachFirmware(t, func(t *testing.T, e *env) {
+		key := e.setup("hunter22")[0]
+		if err := e.sign(key); err != nil {
+			t.Fatal(err)
+		}
+		e.card.SetTouch(false)
+		e.card.Advance(touchCache - time.Second)
+		if err := e.signCached(key); err != nil {
+			t.Errorf("signature while the touch is cached: %v", err)
+		}
+		if got := e.touches(); got != 1 {
+			t.Errorf("the YubiKey was touched %d times, want once", got)
+		}
+		if err := e.sign(key); err == nil {
+			t.Error("the agent signed without a touch after the cached one ran out")
+		}
+		e.card.SetTouch(true)
+		if err := e.sign(key); err != nil {
+			t.Errorf("signature with a new touch: %v", err)
+		}
+		if got := e.touches(); got != 2 {
+			t.Errorf("the YubiKey was touched %d times, want twice", got)
+		}
+	})
+}
+
 // TestReplug verifies that the agent reconnects after the YubiKey is unplugged
 // and reinserted, prompting for the PIN again.
 func TestReplug(t *testing.T) {
@@ -614,7 +643,7 @@ func testForget(t *testing.T, e *env) {
 }
 
 // TestConcurrent verifies that concurrent clients are handled safely and only
-// trigger a single PIN prompt.
+// trigger a single PIN prompt and a single touch.
 func TestConcurrent(t *testing.T) { eachFirmware(t, testConcurrent) }
 
 func testConcurrent(t *testing.T, e *env) {
@@ -627,7 +656,7 @@ func testConcurrent(t *testing.T, e *env) {
 			if !sameKeys(e.keys(), keys) {
 				t.Error("a client got another list of keys")
 			}
-			if err := e.sign(key); err != nil {
+			if err := e.signCached(key); err != nil {
 				t.Errorf("signature: %v", err)
 			}
 		})
@@ -636,8 +665,8 @@ func testConcurrent(t *testing.T, e *env) {
 	if got := e.prompts(); len(got) != 1 {
 		t.Errorf("the user was asked for the PIN %d times, want once", len(got))
 	}
-	if got := e.touches(); got != 8*e.touchesPerSignature() {
-		t.Errorf("the YubiKey was touched %d times for 8 signatures", got)
+	if got := e.touches(); got != e.touchesPerSignature() {
+		t.Errorf("the YubiKey was touched %d times for 8 signatures at once, want %d", got, e.touchesPerSignature())
 	}
 }
 

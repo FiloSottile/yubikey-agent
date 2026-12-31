@@ -5,7 +5,7 @@ yubikey-agent is a seamless ssh-agent for YubiKeys, with flexible and opinionate
 * **Easy to use.** A one-command setup, one environment variable, and it just runs in the background.
 * **Indestructible.** Tolerates unplugging, sleep, and suspend. Never needs restarting.
 * **Compatible.** Provides multiple public keys to work with all services and servers.
-* **Secure.** The best post-quantum security for each YubiKey and server combination. The key (or part of it) is generated on the YubiKey and can't be extracted. Every session requires the PIN, every login requires a touch. Setup takes care of PUK and management key. We choose key types for you based on security and compatibility.
+* **Secure.** The best post-quantum security for each YubiKey and server combination. The key (or part of it) is generated on the YubiKey and can't be extracted. Every session requires the PIN, every login requires a touch, which is remembered for 15 seconds. Setup takes care of PUK and management key. We choose key types for you based on security and compatibility.
 
 Written in pure Go, it's based on [github.com/go-piv/piv-go](https://github.com/go-piv/piv-go) and [golang.org/x/crypto/ssh](https://golang.org/x/crypto/ssh).
 
