@@ -716,7 +716,7 @@ func finishSetup(yk *piv.YubiKey, weak bool, pin string, newPIN, ours bool, out 
 
 // keyTouchPolicy is the touch policy for newly generated keys. Hardware tests
 // override this to TouchPolicyNever so they can run unattended.
-var keyTouchPolicy = piv.TouchPolicyAlways
+var keyTouchPolicy = piv.TouchPolicyCached
 
 // keyLayout describes how an SSH key type is represented on a YubiKey.
 type keyLayout struct {

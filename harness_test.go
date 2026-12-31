@@ -59,6 +59,10 @@ type env struct {
 	// physical actions (Unplug, Plug, SetTouch, Touches). Nil in hardware tests.
 	card *fakeyk.Card
 
+	// joined are the envs of the YubiKeys that share the agent, if this env was
+	// returned by join.
+	joined []*env
+
 	// hw is the hwtest.Card for hardware tests (backed by a physical test key
 	// or its paired fake), or the zero value in standalone fake tests.
 	hw hwtest.Card
@@ -575,7 +579,22 @@ func (e *env) touches() int {
 	return e.card.Touches()
 }
 
-// touchesPerSignature returns the expected touch count per signature.
+// touchCache is how long a touch lasts with [piv.TouchPolicyCached].
+const touchCache = 15 * time.Second
+
+// expireTouch advances the clock of the fake cards until any cached touch has
+// run out. No-op in hardware tests, which don't use touch.
+func (e *env) expireTouch() {
+	if e.card != nil {
+		e.card.Advance(touchCache)
+	}
+	for _, j := range e.joined {
+		j.expireTouch()
+	}
+}
+
+// touchesPerSignature returns the expected touch count per signature made
+// without a cached touch.
 func (e *env) touchesPerSignature() int {
 	if e.card == nil || keyTouchPolicy == piv.TouchPolicyNever {
 		return 0
@@ -1012,7 +1031,17 @@ func (e *env) keys() []*agent.Key {
 }
 
 // sign requests a signature from the agent using key and verifies it.
+//
+// It first lets any cached touch run out, so every signature takes a touch. Use
+// signCached to sign without waiting.
 func (e *env) sign(key ssh.PublicKey) error {
+	e.t.Helper()
+	e.expireTouch()
+	return e.signCached(key)
+}
+
+// signCached is like sign, but doesn't wait for a cached touch to run out.
+func (e *env) signCached(key ssh.PublicKey) error {
 	e.t.Helper()
 	data := make([]byte, 32)
 	rand.Read(data)
@@ -1027,9 +1056,11 @@ func (e *env) sign(key ssh.PublicKey) error {
 }
 
 // login authenticates an SSH client backed solely by the agent against an
-// in-process SSH server that accepts authorized.
+// in-process SSH server that accepts authorized. Like sign, it first lets any
+// cached touch run out.
 func (e *env) login(authorized ...ssh.PublicKey) error {
 	e.t.Helper()
+	e.expireTouch()
 	_, hostKey, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		e.t.Fatal(err)

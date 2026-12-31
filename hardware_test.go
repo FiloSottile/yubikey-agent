@@ -130,8 +130,8 @@ func (b serialBackend) Connect(reader string, mode piv.ShareMode) (piv.Conn, err
 // paired fake card via [hwtest.Key.Pair], overriding keyTouchPolicy to
 // TouchPolicyNever so tests run unattended.
 func TestHardwareKeys(t *testing.T) {
+	defer func(p piv.TouchPolicy) { keyTouchPolicy = p }(keyTouchPolicy)
 	keyTouchPolicy = piv.TouchPolicyNever
-	defer func() { keyTouchPolicy = piv.TouchPolicyAlways }()
 
 	for _, k := range hwtest.Keys(t) {
 		for _, tt := range hardwareTests {
@@ -164,8 +164,8 @@ func hardwareEnv(t *testing.T, k *hwtest.Key, c hwtest.Card) *env {
 // paired fake cards via [hwtest.PairAll]) plugged in simultaneously, skipping
 // if fewer than two test keys are available.
 func TestHardwareMulti(t *testing.T) {
+	defer func(p piv.TouchPolicy) { keyTouchPolicy = p }(keyTouchPolicy)
 	keyTouchPolicy = piv.TouchPolicyNever
-	defer func() { keyTouchPolicy = piv.TouchPolicyAlways }()
 
 	keys := hwtest.Keys(t)
 	if len(keys) < 2 {

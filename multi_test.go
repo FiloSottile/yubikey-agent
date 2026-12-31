@@ -92,7 +92,7 @@ func (otherReader) Connect(reader string, mode piv.ShareMode) (piv.Conn, error) 
 // keys, sign, and typeSetup) are meaningful on the returned env.
 func join(t *testing.T, es []*env) *env {
 	t.Helper()
-	j := &env{t: t}
+	j := &env{t: t, joined: es}
 	var all backends
 	if es[0].card != nil {
 		// Each single-card fake backend names its reader identically, so
